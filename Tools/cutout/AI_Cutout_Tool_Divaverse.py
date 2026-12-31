@@ -556,6 +556,25 @@ def build_items(src: str, log=print) -> list:
     return []
 
 
+def why_unreadable(path: str, exc: Exception) -> str:
+    """Plain reason an input file could not be opened; falls back to the exception text."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(32)
+    except FileNotFoundError:
+        return f"the file is no longer at {path} (moved, renamed, or dragged out of a zip or browser that deleted its copy)"
+    except OSError as e:
+        return f"Windows will not open it: {e.strerror or e}" if sys.platform == "win32" else f"cannot open it: {e.strerror or e}"
+    if not head:
+        return "the file is empty (0 bytes); the download probably did not finish"
+    if head[4:8] == b"ftyp" and head[8:12] in (b"avif", b"avis", b"heic", b"heix", b"mif1"):
+        kind = "AVIF" if head[8:11] == b"avi" else "HEIC"
+        return f"it is really {kind} data with the wrong extension; open it in Paint and save it as PNG"
+    if head.lstrip().lower().startswith((b"<!doc", b"<html", b"<?xml", b"{")):
+        return "it is a web page or text file, not an image; download the image again"
+    return str(exc)
+
+
 def first_item(src: str) -> SourceItem:
     """First frame of a folder or .mng without expanding the whole source."""
     if source_kind(src) == "folder":
@@ -1337,10 +1356,12 @@ def default_output_for(src: str) -> str:
 
 
 def process_source(engine: EngineBase, src: str, opts: Options, out_dir: str, log=print,
-                   progress=None, cancel: threading.Event | None = None, counter=None, claimed=None) -> tuple:
+                   progress=None, cancel: threading.Event | None = None, counter=None, claimed=None,
+                   errors: list | None = None) -> tuple:
     """Cut out every frame of one source path. Returns (ok, fail, last_output_path, total_frames).
     `counter` is a shared [n] for sequence numbering across several sources in one run; `claimed`
-    maps the output files written this session to the source that owns them."""
+    maps the output files written this session to the source that owns them; reasons for failed frames
+    are appended to `errors`."""
     claimed = {} if claimed is None else claimed
     items = build_items(src, log)
     if not items:
@@ -1374,7 +1395,11 @@ def process_source(engine: EngineBase, src: str, opts: Options, out_dir: str, lo
                 last = path
             except Exception as e:
                 fail += 1
-                log(f"[failed] {item.name}: {e}")
+                on_disk = item.path is not None and not isinstance(item, VideoItem)
+                why = why_unreadable(item.path, e) if on_disk else str(e)
+                log(f"[failed] {item.name}: {why}")
+                if errors is not None:
+                    errors.append(why)
             if progress is not None:
                 progress(i + 1, total, last)
     finally:
@@ -1796,12 +1821,13 @@ class PreviewPair:
 
 
 class QueueEntry:
-    __slots__ = ("iid", "path", "kind", "state", "status", "output", "frames", "made_with", "seq0")
+    __slots__ = ("iid", "path", "kind", "state", "status", "output", "frames", "made_with", "seq0", "error")
 
     def __init__(self, iid, path, kind):
         self.iid, self.path, self.kind = iid, path, kind
         self.state = "queued"  # queued | working | done | failed | stopped
         self.status, self.output, self.frames, self.made_with = "Queued", "", "", ""
+        self.error = ""
         self.seq0 = None  # first sequence number, kept so a redo replaces its own files
 
 
@@ -2383,11 +2409,13 @@ class App:
     # ── queue ─────────────────────────────────────────────────────────────────────────────────────
     def add_paths(self, paths):
         known = {os.path.normcase(e.path) for e in self.entries.values()}
-        new, skipped = [], []
+        new, skipped, gone = [], [], []
         for p in paths:
             p = os.path.abspath(p)
             kind = source_kind(p)
-            if not kind:
+            if not os.path.exists(p):
+                gone.append(p)
+            elif not kind:
                 skipped.append(os.path.basename(p))
             elif os.path.normcase(p) in known:
                 continue
@@ -2406,10 +2434,14 @@ class App:
                 known.add(os.path.normcase(p))
                 new.append(iid)
                 self._row(e)
+        if gone:
+            self.log("[queue] not found: " + ", ".join(gone))
+            self.show_problem(f"{len(gone)} item(s) not added because the file does not exist: {gone[0]}\n"
+                              "Files dragged out of a zip or a browser are temporary: save them to a folder first.")
         if skipped:
             self.log(f"[queue] unsupported: {', '.join(skipped)}")
             self.status_var.set(f"Skipped {len(skipped)} unsupported file(s): {', '.join(skipped)[:80]}")
-        elif not new and paths:
+        elif not new and not gone and paths:
             self.status_var.set("Already in the list")
         if not new:
             return
@@ -2482,11 +2514,12 @@ class App:
             self.preview.set(0, None, "Select a row to see it here" if self.order else "")
             self.preview.set(1, None, "")
             return
-        threading.Thread(target=self._load_preview, args=(self.preview_token, e.path, e.kind, e.output, e.state, e.status),
+        threading.Thread(target=self._load_preview, args=(self.preview_token, e.path, e.kind, e.output, e.state, e.status, e.error),
                          daemon=True).start()
 
-    def _load_preview(self, token, path, kind, output, state, status):
+    def _load_preview(self, token, path, kind, output, state, status, error):
         src = out = None
+        no_src = "No preview"
         text = f"Result: {status.lower()}"
         try:
             if kind == "image":
@@ -2497,6 +2530,7 @@ class App:
             else:
                 src = Image.fromarray(first_item(path).rgb())
         except Exception as exc:
+            no_src = "Cannot open this: " + (why_unreadable(path, exc) if kind == "image" else str(exc))
             self.log(f"[preview] {path}: {exc}")
         if output:
             try:
@@ -2507,16 +2541,16 @@ class App:
             except Exception as exc:
                 text = f"Cannot open the result: {exc}"
         elif state == "failed":
-            text = "Failed. The message above or the log says why."
-        self._post("preview", token, src, out, text, path)
+            text = f"Failed: {error}" if error else "Failed. The log says why."
+        self._post("preview", token, src, out, text, path, no_src)
 
-    def _on_preview(self, token, src, out, text, path):
+    def _on_preview(self, token, src, out, text, path, no_src):
         if token != self.preview_token:
             return
         if path != getattr(self, "_preview_path", None):
             self._preview_path = path
             self.preview.fit()
-        self.preview.set(0, src, "No preview")
+        self.preview.set(0, src, no_src)
         self.preview.set(1, out, text)
 
     # ── actions ───────────────────────────────────────────────────────────────────────────────────
@@ -2595,6 +2629,7 @@ class App:
         t0 = time.monotonic()
         written = failed = 0
         left = list(todo)
+        reasons = []  # (source name, why)
         try:
             self._post("status", "Loading model...")
             engine = self.cache.get(opts, log=self.log)
@@ -2613,6 +2648,8 @@ class App:
                     if total > 1 and i % 5 == 0:
                         self._post("row", e.iid, "working", f"Working {i} / {total}", last, str(total), "")
 
+                errors = []
+                e.error = ""
                 try:
                     out_dir = opts.output.strip() or default_output_for(e.path)
                     os.makedirs(out_dir, exist_ok=True)
@@ -2621,12 +2658,15 @@ class App:
                         e.seq0 = seq_next if e.seq0 is None else e.seq0
                         counter = [e.seq0 - 1]
                     ok, bad, last, total = process_source(engine, e.path, opts, out_dir, log=self.log, progress=progress,
-                                                          cancel=self.cancel, counter=counter, claimed=self.claimed)
+                                                          cancel=self.cancel, counter=counter, claimed=self.claimed,
+                                                          errors=errors)
                     if counter:
                         seq_next = max(seq_next, counter[0] + 1)
                     written += ok
                     failed += bad
                     if bad:
+                        e.error = errors[0]
+                        reasons.append((os.path.basename(e.path), errors[0]))
                         row = ("failed", f"Failed {bad} of {total}" if total > 1 else "Failed")
                     elif ok < total:
                         row = ("stopped", f"Stopped at {ok} / {total}")
@@ -2635,10 +2675,14 @@ class App:
                     self._post("row", e.iid, *row, last, str(total), "")
                 except Exception as exc:
                     failed += 1
+                    e.error = str(exc)
+                    reasons.append((os.path.basename(e.path), str(exc)))
                     self.log(f"[failed] {e.path}: {exc}")
                     self._post("row", e.iid, "failed", "Failed", "", "", "")
-                    self._post("problem", f"{os.path.basename(e.path)}: {exc}", "")
                 left.remove(e)
+            if reasons:
+                more = f"  (and {len(reasons) - 1} more; select a row to see its reason)" if len(reasons) > 1 else ""
+                self._post("problem", f"{reasons[0][0]}: {reasons[0][1]}{more}", "")
             self._post("status", f"{'Stopped' if self.cancel.is_set() else 'Finished'}: {written} written, {failed} failed, "
                                  f"{time.monotonic() - t0:.1f} s")
             self.log(f"[run] {written} written, {failed} failed, {time.monotonic() - t0:.1f} s")
