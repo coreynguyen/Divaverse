@@ -667,7 +667,7 @@ def ort_cuda_check(log=print) -> tuple:
         _ORT_CUDA = (False, "onnxruntime is not installed")
         return _ORT_CUDA
     if "CUDAExecutionProvider" not in ort.get_available_providers():
-        _ORT_CUDA = (False, f"onnxruntime {ort.__version__} is not a CUDA build")
+        _ORT_CUDA = (False, f"This Python has the CPU-only onnxruntime {ort.__version__}")
         return _ORT_CUDA
     missing = []
     if sys.platform == "win32":
@@ -1869,6 +1869,7 @@ class App:
         self.problem_fix = None
         self.preview_token = 0
         self.setup_win = None
+        self.after_stop = None  # action waiting for the current run to stop
         self._style()
         self._build()
         self.drop_mode = enable_drop(self.root, [self.root, self.drop_zone, self.tree], self.add_paths, dnd)
@@ -2327,7 +2328,12 @@ class App:
         self.progress_var.set(100.0 * v)
 
     def _on_problem(self, text, component):
-        self.show_problem(text, (lambda: self.open_setup()) if component else None, "Open Setup...")
+        if component == "rembg_gpu":
+            self.show_problem(text + "\nThe button installs the GPU version: this window closes, a console shows the "
+                              "download (about 250 MB or more), then the tool opens again.",
+                              lambda: self._repair(component), "Install GPU support")
+        else:
+            self.show_problem(text, self.open_setup if component else None, "Open Setup...")
 
     def _on_ready(self, devices, models):
         self.ready = True
@@ -2366,6 +2372,10 @@ class App:
         self.worker = None
         self.seq_next = seq_next
         self._refresh_run()
+        if self.after_stop is not None:
+            action, self.after_stop = self.after_stop, None
+            action()
+            return
         queued = [i for i in self.order if self.entries[i].state == "queued"]
         if self.opts.start_on_add and queued and not stopped:  # files dropped while busy
             self.start(queued)
@@ -2591,6 +2601,7 @@ class App:
             self.log(f"[run] {engine.device_info()} | {len(todo)} source(s)")
             if engine.warning:
                 self._post("problem", engine.warning, ENGINE_COMPONENT[opts.engine])
+            self._post("status", "Cutting out...")
             for n, e in enumerate(todo):
                 if self.cancel.is_set():
                     break
@@ -2719,21 +2730,24 @@ class App:
         if current:
             self.status_var.set("This Python will be used every time")
             self.setup_win.destroy()
-        elif self._idle("switch Python"):
+        elif self._idle(lambda: self._use_python(exe, current)):
             self._save()
             spawn_self(exe, "--this-python")
             self.on_close()
 
     def _repair(self, name):
-        if self._idle("install packages"):
+        if self._idle(lambda: self._repair(name)):
             self._save()
             spawn_self(console_python(sys.executable), "--repair", name)
             self.on_close()
 
-    def _idle(self, what) -> bool:
+    def _idle(self, retry) -> bool:
+        """True when nothing is running; otherwise stop the run and call `retry` once it has ended."""
         if self.worker is None:
             return True
-        self.status_var.set(f"Stop the current run before you {what}")
+        self.after_stop = retry
+        self.stop()
+        self.status_var.set("Stopping after the current image, then continuing...")
         return False
 
     def _save(self):
