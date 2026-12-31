@@ -94,3 +94,20 @@ jobs:
             st_*.bmp
             st_*.json
             build.log
+
+  cutout-tool:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Test the Python cutout tool
+        shell: pwsh
+        run: |
+          python -m pip install -q numpy pillow opencv-python pytest
+          $out = python -m pytest -q -rs --tb=short Tools/cutout 2>&1 | ForEach-Object { "$_" }
+          $code = $LASTEXITCODE
+          $out | Select-Object -Last 60 | Write-Output
+          if ($code) { Write-Output ("::error::" + (($out | Select-Object -Last 40) -join '%0A')) }
+          exit $code

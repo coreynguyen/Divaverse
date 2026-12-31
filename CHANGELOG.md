@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (tools)
+- `Tools/cutout`: the Python AI background-removal tool now lives in the repository. It picks a working Python by
+  itself, names missing CUDA DLLs, installs its packages from a Setup window, and waits for the button before starting.
+
 ## 0.15.1
 - Diva page: the figure stands directly on the page with a contact shadow and a mirror-floor reflection; no card,
   backdrop or frame behind her (banner, or a frame of her first clip when there is no banner or cover).

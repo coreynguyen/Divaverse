@@ -1,0 +1,91 @@
+"""GUI and pipeline tests with a dummy matte (no model or GPU needed): python -m pytest Tools/cutout
+Linux needs a display: xvfb-run -a python -m pytest Tools/cutout"""
+import os,time,shutil,threading,numpy as np,pytest,sys
+from pathlib import Path
+from PIL import Image,ImageDraw
+import AI_Cutout_Tool_Divaverse as M
+class F(M.EngineBase):
+    name="transparent_bg";label="fake";boom=False;slow=0;seen=[]
+    def load(s,d,log=print,**k):
+        if F.boom: raise SystemExit("boom")
+    def matte(s,rgb): time.sleep(F.slow); return ((rgb.min(2)<200)*255).astype(np.uint8)
+    def device_info(s): return "fake"
+def img(p,c="purple",ext=None):
+    p.parent.mkdir(exist_ok=True,parents=True); im=Image.new("RGB",(208,312),"white");ImageDraw.Draw(im).ellipse((60,20,150,290),fill=c);im.save(p);return str(p)
+def spin(a,t=8,until=None):
+    e=time.time()+t
+    while time.time()<e:
+        a.root.update(); time.sleep(.01)
+        if until and until(): 
+            for _ in range(20): a.root.update(); time.sleep(.01)
+            return
+    if until: raise TimeoutError
+@pytest.fixture
+def app(tmp_path,monkeypatch):
+    monkeypatch.setattr(M,"STATE_DIR",tmp_path/"st"); monkeypatch.setattr(M,"legacy_settings_path",lambda:tmp_path/"no")
+    monkeypatch.setitem(M.ENGINES,"transparent_bg",F); F.boom=False;F.slow=0
+    o=M.Options(engine="transparent_bg",output=str(tmp_path/"out"))
+    a=M.App([],o); spin(a,60,lambda:a.ready); yield a
+    a.root.destroy()
+idle=lambda a:(lambda:a.worker is None)
+st=lambda a:[a.entries[i].state for i in a.order]
+def test_fail_retry(app,tmp_path):
+    F.boom=True; app.add_paths([img(tmp_path/"a.png")]); app.run_clicked(); spin(app,8,idle(app))
+    assert st(app)==["failed"] and app.banner.winfo_ismapped()
+    F.boom=False; app.run_clicked(); spin(app,8,idle(app)); assert st(app)==["done"] and not app.banner.winfo_ismapped()
+    spin(app,1); assert app.preview.images[1] is not None
+    w=[c.winfo_width() for c in app.preview.canvases]; assert abs(w[0]-w[1])<=8
+    app.V["post"].set("None"); assert "Redo" in app.run_btn.cget("text"); app.run_clicked(); spin(app,8,idle(app))
+    assert app.entries[app.order[0]].made_with.endswith("None") and len(os.listdir(tmp_path/"out"))==1
+def test_collisions(app,tmp_path):
+    app.add_paths([img(tmp_path/"a/g.png"),img(tmp_path/"b/g.png","green"),img(tmp_path/"a/g.jpg","red")])
+    for _ in 1,2: app.start(list(app.order)); spin(app,8,idle(app)); assert sorted(os.listdir(tmp_path/"out"))==["g.png","g_2.png","g_3.png"]
+def test_source_safe(app,tmp_path):
+    p=img(tmp_path/"a/g.png"); b=Path(p).read_bytes(); app.V["output"].set(str(tmp_path/"a")); app.add_paths([p]); app.run_clicked(); spin(app,8,idle(app))
+    assert Path(p).read_bytes()==b and (tmp_path/"a/g_cutout.png").exists()
+def test_stop(app,tmp_path):
+    F.slow=.4; app.V["start_on_add"].set(True); app.add_paths([img(tmp_path/f"{i}.png") for i in range(4)]); spin(app,.2); app.run_clicked(); spin(app,2.5)
+    assert app.worker is None and st(app).count("queued")>=2
+def test_sequence(app,tmp_path):
+    app.V["naming"].set("sequence"); app.V["start_on_add"].set(True)
+    app.add_paths([img(tmp_path/"a.png")]); spin(app,8,idle(app)); app.add_paths([img(tmp_path/"b.png")]); spin(app,8,idle(app))
+    assert sorted(os.listdir(tmp_path/"out"))==["0001.png","0002.png"]
+    app.start(list(app.order)); spin(app,8,idle(app)); assert len(os.listdir(tmp_path/"out"))==2
+def test_folder_partial(app,tmp_path):
+    for i in range(12): img(tmp_path/f"f/{i}.png")
+    F.slow=.1; app.add_paths([str(tmp_path/"f")]); app.run_clicked(); spin(app,.5); app.stop(); spin(app,8,idle(app)); assert st(app)==["stopped"]
+def test_waits_for_button(app,tmp_path):
+    (tmp_path/"no").write_text('{"auto_process": true}'); assert not M.load_settings().start_on_add  # old saved setting
+    app.add_paths([img(tmp_path/"a.png")]); spin(app,1)
+    assert st(app)==["queued"] and app.worker is None and not (tmp_path/"out").exists()
+    app.run_clicked(); spin(app,8,idle(app)); assert st(app)==["done"]
+    app.add_paths([img(tmp_path/"b.png")]); spin(app,1); assert st(app)==["done","queued"]
+def test_drop_while_busy_waits(app,tmp_path):
+    F.slow=.5; app.add_paths([img(tmp_path/"a.png")]); app.run_clicked(); app.add_paths([img(tmp_path/"b.png")]); spin(app,2)
+    assert st(app)==["done","queued"]
+def test_pick():
+    store=r"C:\Program Files\WindowsApps\PythonSoftwareFoundation.Python.3.10_x\python.exe"; reg=r"C:\Users\me\AppData\Local\Programs\Python\Python310\python.exe"
+    ok=lambda p:{"core":True}
+    assert M.pick_python(store,"",[store,reg],ok)==reg and M.pick_python(store,"",[store,reg],lambda p:{})==store
+    assert M.pick_python(reg,"",[store,reg],ok)==reg and M.pick_python(reg,store,[],ok)==store
+def test_pip():
+    assert M.pip_steps("rembg_gpu",{"onnxruntime-gpu":"1.18.0","rembg":"2"},True,(3,10))==[["install","--upgrade","onnxruntime-gpu>=1.21,<1.24"]]
+    s=M.pip_steps("rembg_gpu",{"onnxruntime":"1","onnxruntime-gpu":"1"},False,(3,10)); assert s[0][:2]==["uninstall","-y"] and "[cuda,cudnn]" in s[1][2] and "rembg" in s[1]
+windows=pytest.mark.skipif(sys.platform!="win32",reason="Windows only")
+@windows
+def test_windows_environment():
+    found=M.find_pythons(); print(found); assert found and M.probe_python(found[0]).get("core")
+    assert M.load_cuda_dlls(["cudnn64_8.dll","kernel32.dll"])==["cudnn64_8.dll"]
+@windows
+def test_explorer_launch(tmp_path,monkeypatch):
+    """The hand-over used by Setup and by a Store Python: explorer.exe -> .cmd -> this script."""
+    d=tmp_path/"a b"; d.mkdir(); s=d/"probe.py"; s.write_text("import sys,pathlib;pathlib.Path(__file__).with_name('ok.txt').write_text(repr(sys.argv[1:]))")
+    monkeypatch.setattr(M,"STATE_DIR",tmp_path/"st"); monkeypatch.setattr(M,"__file__",str(s))
+    M.spawn_self(sys.executable,"--x","100% a&b.png")
+    for _ in range(100):
+        if (d/"ok.txt").exists(): break
+        time.sleep(.2)
+    time.sleep(.3); assert (d/"ok.txt").read_text()==repr(["--x","100% a&b.png"])
+@windows
+def test_native_drop(app):
+    assert app.drop_mode.startswith(("native","tkinterdnd2"))
