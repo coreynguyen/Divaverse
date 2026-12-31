@@ -63,6 +63,11 @@ def test_waits_for_button(app,tmp_path):
 def test_drop_while_busy_waits(app,tmp_path):
     F.slow=.5; app.add_paths([img(tmp_path/"a.png")]); app.run_clicked(); app.add_paths([img(tmp_path/"b.png")]); spin(app,2)
     assert st(app)==["done","queued"]
+def test_banner_repair_during_run(app,tmp_path,monkeypatch):
+    ran=[]; monkeypatch.setattr(M,"spawn_self",lambda *a:ran.append(a[1:])); monkeypatch.setattr(app,"on_close",lambda:None)
+    F.slow=.5; app.add_paths([img(tmp_path/"a.png")]); app.run_clicked(); app._post("problem","CPU only","rembg_gpu"); spin(app,.2)
+    assert app.banner_btn.cget("text")=="Install GPU support"
+    app.banner_btn.invoke(); assert not ran; spin(app,8,lambda:bool(ran)); assert ran==[("--repair","rembg_gpu")]
 def test_pick():
     store=r"C:\Program Files\WindowsApps\PythonSoftwareFoundation.Python.3.10_x\python.exe"; reg=r"C:\Users\me\AppData\Local\Programs\Python\Python310\python.exe"
     ok=lambda p:{"core":True}

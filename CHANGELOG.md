@@ -3,6 +3,7 @@
 ## Unreleased (tools)
 - `Tools/cutout`: the Python AI background-removal tool now lives in the repository. It picks a working Python by
   itself, names missing CUDA DLLs, installs its packages from a Setup window, and waits for the button before starting.
+  When rembg can only use the CPU, the banner installs the GPU version in one click.
 
 ## 0.15.1
 - Diva page: the figure stands directly on the page with a contact shadow and a mirror-floor reflection; no card,
