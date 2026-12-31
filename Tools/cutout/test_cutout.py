@@ -68,6 +68,14 @@ def test_banner_repair_during_run(app,tmp_path,monkeypatch):
     F.slow=.5; app.add_paths([img(tmp_path/"a.png")]); app.run_clicked(); app._post("problem","CPU only","rembg_gpu"); spin(app,.2)
     assert app.banner_btn.cget("text")=="Install GPU support"
     app.banner_btn.invoke(); assert not ran; spin(app,8,lambda:bool(ran)); assert ran==[("--repair","rembg_gpu")]
+def test_unreadable_sources_say_why(app,tmp_path):
+    a,b=tmp_path/"a.png",tmp_path/"b.png"; img(a); b.write_bytes(b"\0\0\0\x1cftypavif"+b"\0"*99)
+    app.add_paths([str(tmp_path/"never.png"),str(a),str(b)]); assert len(app.order)==2 and app.banner_text.cget("text")
+    spin(app,8,lambda:app.preview.images[0] is not None)  # Windows cannot delete it while the preview reads it
+    os.remove(a); app.run_clicked(); spin(app,8,idle(app)); spin(app,.5)
+    assert "no longer at" in app.banner_text.cget("text") and app.banner.winfo_ismapped()
+    assert "no longer at" in app.preview.texts[0] and "no longer at" in app.preview.texts[1]
+    assert "AVIF" in app.entries[app.order[1]].error
 def test_pick():
     store=r"C:\Program Files\WindowsApps\PythonSoftwareFoundation.Python.3.10_x\python.exe"; reg=r"C:\Users\me\AppData\Local\Programs\Python\Python310\python.exe"
     ok=lambda p:{"core":True}
