@@ -105,6 +105,10 @@ def test_sheer_gui_pick_and_keep(app,tmp_path):
 def test_sheer_leaves_solid_parts_in_fabric_colour():
     I,m,_=sheer_scene(); I[5:45,60:140]=(125,85,150); m[5:45,60:140]=255  # solid horn in the veil's own hue
     a=M.sheer_cutout(I,m)[1]; assert a[10:40,70:130].min()>250 and a[80,60]<120
+def test_sheer_leaves_shiny_black_solid():
+    I,m,_=sheer_scene(); I[262:296,20:120]=12; m[262:296,20:120]=255  # black boot with white and lilac reflections
+    I[262:270,40:90]=250; I[275:283,30:100]=(205,185,222)
+    a=M.sheer_cutout(I,m)[1]; assert a[264:294,24:116].min()>250 and a[80,60]<120
 def test_sheer_offer(app,tmp_path):
     I,m,_=sheer_scene(); I[100:130,170:200]=(240,150,175); p=tmp_path/"v.png"; Image.fromarray(I).save(p)
     assert M.has_sheer(I,m) and M.sheer_cutout(I,m)[1][115,185]>250  # pink patch stays solid beside purple fabric
