@@ -9,6 +9,7 @@
   New "See-through fabric" option: solves the real transparency and colour of sheer fabric on a plain background.
   When it is off and an image looks like it needs it, a banner offers to turn it on and redo those images.
   Solid parts in the fabric's colour (horns, lined sleeves, shiny boots) no longer turn slightly transparent.
+  Reflections on black boots and satin ribbons are no longer mistaken for thin fabric.
 
 ## 0.15.1
 - Diva page: the figure stands directly on the page with a contact shadow and a mirror-floor reflection; no card,

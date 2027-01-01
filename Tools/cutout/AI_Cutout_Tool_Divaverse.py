@@ -886,22 +886,35 @@ def _smooth(x, a, b):
     return t * t * (3 - 2 * t)
 
 
-def light_areas(a: np.ndarray, where: np.ndarray) -> np.ndarray:
+def light_areas(a: np.ndarray, fabric: np.ndarray, subject: np.ndarray) -> np.ndarray:
     """0..1: how much each neighbourhood lets the background through, judged by its mean density.
-    Solid parts in the fabric's colour (horns, lined sleeves, shiny boots) measured 0.79 and up, sheer
-    fabric including its dark folds 0.77 and down. Outlines are left out: antialiasing makes them light."""
+    Solid parts in the fabric's colour (horns, lined sleeves) measured 0.79 and up, sheer fabric including
+    its dark folds 0.77 and down. Dense pixels of any colour count, so a highlight on a shiny black boot is
+    judged with the leather around it. Outlines are left out: antialiasing makes them light."""
     k = max(9, min(a.shape) // 35) | 1
-    inner = cv2.erode(where.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(np.float32)
+    inner = cv2.erode(subject.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(np.float32)
+    inner *= fabric | (a > 0.9)
     n = cv2.blur(inner, (k, k))
     mean = cv2.blur(a * inner, (k, k)) / np.maximum(n, 1e-4)
     mean = np.where(n > 0.02, mean, a)  # strips too thin to have an inside: judge the pixel itself
     area = 1 - _smooth(mean, 0.72, 0.80)
-    soft = cv2.GaussianBlur(a, (0, 0), 1.0)
-    own = 1 - _smooth(soft, 0.52, 0.68)  # a clearly light pixel in a dense fold
-    # dense folds touching clearly sheer fabric belong to it; horns and boots have none nearby
-    light = cv2.erode(((area > 0.5) & (inner > 0)).astype(np.uint8), np.ones((5, 5), np.uint8))
+    # Sheer pieces hang in front of the background and border on it; a highlight on a shiny boot or satin
+    # ribbon borders on dense material. Folds next to a sheer piece belong to it.
+    light = np.zeros(a.shape, np.uint8)
+    count, lab, st, _ = cv2.connectedComponentsWithStats((fabric & subject & (a < 0.72)).astype(np.uint8), connectivity=4)
+    for i in range(1, count):
+        x, y, w, h, area_px = st[i]
+        if area_px < max(40, 2.2e-4 * a.size):
+            continue
+        sl = np.s_[max(0, y - 5):y + h + 5, max(0, x - 5):x + w + 5]
+        part = (lab[sl] == i).astype(np.uint8)
+        ring = (cv2.dilate(part, np.ones((9, 9), np.uint8)) > 0) & (part == 0)
+        open_air, dense = (~subject[sl])[ring].mean(), ((a[sl] > 0.9) & subject[sl])[ring].mean()
+        if open_air > 0.25 and open_air > 1.3 * dense:
+            light[sl] |= part
     near = cv2.blur(cv2.dilate(light, np.ones((2 * k + 1, 2 * k + 1), np.uint8)).astype(np.float32), (k, k))
-    return np.maximum(np.maximum(area, own), near * (1 - _smooth(soft, 0.74, 0.86))).astype(np.float32)
+    sure = near * (1 - _smooth(cv2.GaussianBlur(a, (0, 0), 1.0), 0.74, 0.86))
+    return np.maximum(area * np.maximum(near, n < 0.02), sure).astype(np.float32)
 
 
 def flat_background(rgb: np.ndarray, matte: np.ndarray):
@@ -982,7 +995,7 @@ def sheer_cutout(rgb: np.ndarray, matte: np.ndarray, color: str = "", opacity: i
     reach[np.unique(lab[outside])] = True
     reach[0] = False
     w = np.where(reach[lab] & (solid == 0), np.maximum(fabric, plain), 0).astype(np.float32)
-    w *= light_areas(np.clip(loss / 0.72, 0, 1), (w > 0.3) & (m > 0.9))
+    w *= light_areas(np.clip(loss / 0.72, 0, 1), w > 0.3, m > 0.9)
     w = cv2.GaussianBlur(w, (0, 0), 1.0) * (1 - cv2.GaussianBlur(solid.astype(np.float32), (0, 0), 1.0))
 
     alpha = (w * a + (1 - w) * m) * _smooth(m, 0, 0.15)
