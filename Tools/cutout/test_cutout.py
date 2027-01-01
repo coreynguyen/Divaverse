@@ -80,6 +80,27 @@ def test_rembg_matte_is_not_thresholded(monkeypatch):
     import types
     seen={}; monkeypatch.setitem(sys.modules,"rembg",types.SimpleNamespace(remove=lambda im,**k:(seen.update(k),im.convert("L"))[1]))
     M.RembgEngine().matte(np.zeros((4,4,3),np.uint8)); assert not seen.get("post_process_mask")
+def sheer_scene():
+    """White studio, skin body, 30% purple veil hanging off it, a white badge with a dark rim on the veil."""
+    F=np.float32([110,40,160]); I=np.full((300,300,3),255,np.float32); m=np.zeros((300,300),np.uint8); al=np.zeros((300,300),np.float32)
+    al[50:250,40:200]=.3; I[50:250,40:200]=.3*F+.7*255; m[50:250,40:200]=250
+    I[40:260,160:240]=(230,197,181); m[40:260,160:240]=255; al[40:260,160:240]=1
+    yy,xx=np.mgrid[0:300,0:300]; r=np.hypot(yy-150,xx-100); I[r<30]=(70,25,100); I[r<22]=255; m[r<30]=255; al[r<30]=1
+    return I.astype(np.uint8),m,al
+def test_sheer_recovers_alpha():
+    I,m,al=sheer_scene(); density=1-40/255  # true light loss of this fabric at full density
+    fg,a,w,why=M.sheer_cutout(I,m,"",round((1-density)*100)); assert not why
+    a=a/255; assert abs(a[80,60]-.3)<.03 and np.abs(fg[80,60].astype(int)-(110,40,160)).max()<12  # veil: true alpha and colour
+    assert a[150,200]>.98 and a[150,100]>.98 and a[10,10]==0  # skin and white badge stay solid
+    back=fg*a[...,None]+255*(1-a[...,None]); assert np.abs(back-I)[m>0].mean()<1.5
+    assert "plain" in M.sheer_cutout(np.random.default_rng(0).integers(0,255,I.shape,np.uint8),m)[3]
+def test_sheer_gui_pick_and_keep(app,tmp_path):
+    I,_,_=sheer_scene(); p=tmp_path/"v.png"; Image.fromarray(I).save(p); app.add_paths([str(p)]); spin(app,8,lambda:app.preview.images[0] is not None)
+    app.V["sheer"].set(True); spin(app,.3); assert app.sheer_box.winfo_ismapped()
+    c=app.preview.canvases[0]; s=app.preview._scale(c,app.preview.images[0]); at=lambda x,y:dict(x=int(c.winfo_width()/2+(x-150)*s),y=int(c.winfo_height()/2+(y-150)*s))
+    app.pick_fabric(); c.event_generate("<ButtonPress-1>",**at(60,80)); app.root.update(); assert app.opts.sheer_color=="#%02x%02x%02x"%tuple(I[80,60])
+    app.pick_solid(); c.event_generate("<ButtonPress-1>",**at(60,80)); app.root.update(); e=app.entries[app.order[0]]; assert abs(e.keep[0][0]-.2)<.02
+    app.reset_solid(); app.V["post"].set("None"); app.run_clicked(); spin(app,8,idle(app)); out=np.asarray(Image.open(e.output)); assert e.made_with.endswith("sheer")
 def test_pick():
     store=r"C:\Program Files\WindowsApps\PythonSoftwareFoundation.Python.3.10_x\python.exe"; reg=r"C:\Users\me\AppData\Local\Programs\Python\Python310\python.exe"
     ok=lambda p:{"core":True}

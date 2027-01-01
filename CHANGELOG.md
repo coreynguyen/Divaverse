@@ -6,6 +6,7 @@
   When rembg can only use the CPU, the banner installs the GPU version in one click.
   Files that cannot be opened now say why (gone, empty, wrong format) in the banner and preview.
   rembg mattes keep partial transparency (sheer fabric, hair); they were being forced to solid black/white.
+  New "See-through fabric" option: solves the real transparency and colour of sheer fabric on a plain background.
 
 ## 0.15.1
 - Diva page: the figure stands directly on the page with a contact shadow and a mirror-floor reflection; no card,
