@@ -125,6 +125,38 @@ def test_pick():
 def test_pip():
     assert M.pip_steps("rembg_gpu",{"onnxruntime-gpu":"1.18.0","rembg":"2"},True,(3,10))==[["install","--upgrade","onnxruntime-gpu>=1.21,<1.24"]]
     s=M.pip_steps("rembg_gpu",{"onnxruntime":"1","onnxruntime-gpu":"1"},False,(3,10)); assert s[0][:2]==["uninstall","-y"] and "[cuda,cudnn]" in s[1][2] and "rembg" in s[1]
+FAKE_WORKER='''import sys,json,numpy as np
+print("loading noise",file=sys.stderr); print(json.dumps({"ok":True,"gpu":"fake"}),flush=True)
+for line in sys.stdin:
+    r=json.loads(line); a=np.load(r["input"]).astype(np.uint16)*257
+    if a.shape[0]==99: sys.exit(7)
+    if a.shape[0]==98: print(json.dumps({"ok":False,"error":"boom"}),flush=True); continue
+    alpha=np.where(a[...,1]>1.3*np.maximum(a[...,0],a[...,2]),0,65535).astype(np.uint16)
+    np.save(r["output"],np.dstack([a,alpha])); print(json.dumps({"ok":True}),flush=True)
+'''
+@pytest.fixture
+def ck(tmp_path,monkeypatch):
+    monkeypatch.setattr(M,"STATE_DIR",tmp_path/"st"); monkeypatch.setattr(M,"CK_WORKER",FAKE_WORKER); monkeypatch.setattr(M,"ck_python",lambda:Path(sys.executable))
+    M.ck_dir().mkdir(parents=True); (M.ck_dir()/"installed.json").write_text('{"commit":"%s"}'%M.CK_COMMIT)
+def green(h=120):
+    I=np.full((h,100,3),(0,177,64),np.uint8); I[20:80,30:70]=(150,60,170); return I
+def test_corridorkey_engine(ck):
+    c=M.EngineCache(); o=M.Options(engine="corridorkey",post="Aggressive",sheer=True); e=c.get(o); notes=[]
+    r=M.cut_out(e,green(),o,notes=notes); assert not notes and r[50,50].tolist()==[150,60,170,255] and r[5,5,3]==0
+    assert c.get(o) is e
+    with pytest.raises(RuntimeError,match="boom"): e.key(green(98))
+    with pytest.raises(RuntimeError,match="exit code 7"): e.key(green(99))
+    e2=c.get(o); assert e2 is not e and e2.alive()  # a dead helper is replaced
+    white=np.full((120,100,3),255,np.uint8); white[20:80,30:70]=(0,177,64); M.cut_out(e2,white,o,notes=notes); assert "green or blue" in notes[0]
+    p2=e2.proc; c.close(); assert p2.poll() is not None
+def test_corridorkey_screen_and_despill():
+    assert M.screen_colour(green())=="green" and M.screen_colour(np.full((50,50,3),255,np.uint8))=="" and M.screen_colour(np.full((50,50,3),(20,60,220),np.uint8))=="blue"
+    assert M.despill(np.uint8([[[100,200,100]]]),"green",1).tolist()==[[[150,100,150]]] and M.despill(np.uint8([[[150,60,170]]]),"green",1).tolist()==[[[150,60,170]]]
+def test_corridorkey_gui(app,ck,tmp_path):
+    p=tmp_path/"g.png"; Image.fromarray(green()).save(p); app.V["engine"].set("corridorkey"); app._fill_engines(); app._sync()
+    assert str(app.post_cb.cget("state"))=="disabled" and not app.sheer_box.winfo_ismapped()
+    app.add_paths([str(p)]); app.run_clicked(); spin(app,15,idle(app)); spin(app,.3); e=app.entries[app.order[0]]
+    assert e.state=="done" and e.made_with.startswith("CorridorKey") and np.asarray(Image.open(e.output))[50,50,3]==255; app.cache.close()
 windows=pytest.mark.skipif(sys.platform!="win32",reason="Windows only")
 @windows
 def test_windows_environment():

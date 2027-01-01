@@ -57,7 +57,7 @@ Apps/Player/src/
 Tools/build      mingw_testbuild.sh (cross-build + import check), wine_selftest.sh (regression matrix under Wine)
 Tools/refmkv     make_reference.sh: builds the reference clips (ffmpeg, offline)
 Tools/divapack   offline clip packer (Python + ffmpeg); content production is a separate tool, not part of the Player
-Tools/cutout     AI background removal for images, folders and video (Python GUI); offline, not part of the Player
+Tools/cutout     AI background removal for images, folders and video (Python GUI; can install CorridorKey 2.0 for green screens); offline, not part of the Player
 TestAssets       Divas/Luna (reference clips, schema 1), SHOW-000001 (legacy manifest form)
 Documentation    ARCHITECTURE.md (rules, modules, what is not implemented) and DIVAVERSE_MKV_INPUT_SPEC.md (input contract); archive/ is historical
 ```
