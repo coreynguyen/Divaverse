@@ -22,6 +22,7 @@ def spin(a,t=8,until=None):
     if until: raise TimeoutError
 @pytest.fixture
 def app(tmp_path,monkeypatch):
+    monkeypatch.setattr(F,"matte",F.matte)
     monkeypatch.setattr(M,"STATE_DIR",tmp_path/"st"); monkeypatch.setattr(M,"legacy_settings_path",lambda:tmp_path/"no")
     monkeypatch.setitem(M.ENGINES,"transparent_bg",F); F.boom=False;F.slow=0
     o=M.Options(engine="transparent_bg",output=str(tmp_path/"out"))
@@ -100,7 +101,15 @@ def test_sheer_gui_pick_and_keep(app,tmp_path):
     c=app.preview.canvases[0]; s=app.preview._scale(c,app.preview.images[0]); at=lambda x,y:dict(x=int(c.winfo_width()/2+(x-150)*s),y=int(c.winfo_height()/2+(y-150)*s))
     app.pick_fabric(); c.event_generate("<ButtonPress-1>",**at(60,80)); app.root.update(); assert app.opts.sheer_color=="#%02x%02x%02x"%tuple(I[80,60])
     app.pick_solid(); c.event_generate("<ButtonPress-1>",**at(60,80)); app.root.update(); e=app.entries[app.order[0]]; assert abs(e.keep[0][0]-.2)<.02
-    app.reset_solid(); app.V["post"].set("None"); app.run_clicked(); spin(app,8,idle(app)); out=np.asarray(Image.open(e.output)); assert e.made_with.endswith("sheer")
+    app.reset_solid(); app.V["post"].set("None"); app.run_clicked(); spin(app,8,idle(app)); out=np.asarray(Image.open(e.output)); assert e.made_with.startswith("See-through")
+def test_sheer_offer(app,tmp_path):
+    I,m,_=sheer_scene(); I[100:130,170:200]=(240,150,175); p=tmp_path/"v.png"; Image.fromarray(I).save(p)
+    assert M.has_sheer(I,m) and M.sheer_cutout(I,m)[1][115,185]>250  # pink patch stays solid beside purple fabric
+    app.V["post"].set("None"); app.add_paths([str(p),img(tmp_path/"plain.png","navy")]); M.ENGINES["transparent_bg"].matte=lambda s,r:m if r.shape[0]==300 else ((r.min(2)<200)*255).astype(np.uint8)
+    app.run_clicked(); spin(app,8,idle(app)); spin(app,.3); assert app.banner_btn.cget("text")=="Turn on and redo"
+    app.banner_btn.invoke(); spin(app,8,idle(app)); spin(app,.3); a,b=(app.entries[i] for i in app.order)
+    assert app.opts.sheer and a.made_with.startswith("See") and not b.made_with.startswith("See") and not app.banner.winfo_ismapped()
+    assert np.asarray(Image.open(a.output))[80,60,3]<140
 def test_pick():
     store=r"C:\Program Files\WindowsApps\PythonSoftwareFoundation.Python.3.10_x\python.exe"; reg=r"C:\Users\me\AppData\Local\Programs\Python\Python310\python.exe"
     ok=lambda p:{"core":True}
