@@ -886,6 +886,24 @@ def _smooth(x, a, b):
     return t * t * (3 - 2 * t)
 
 
+def light_areas(a: np.ndarray, where: np.ndarray) -> np.ndarray:
+    """0..1: how much each neighbourhood lets the background through, judged by its mean density.
+    Solid parts in the fabric's colour (horns, lined sleeves, shiny boots) measured 0.79 and up, sheer
+    fabric including its dark folds 0.77 and down. Outlines are left out: antialiasing makes them light."""
+    k = max(9, min(a.shape) // 35) | 1
+    inner = cv2.erode(where.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(np.float32)
+    n = cv2.blur(inner, (k, k))
+    mean = cv2.blur(a * inner, (k, k)) / np.maximum(n, 1e-4)
+    mean = np.where(n > 0.02, mean, a)  # strips too thin to have an inside: judge the pixel itself
+    area = 1 - _smooth(mean, 0.72, 0.80)
+    soft = cv2.GaussianBlur(a, (0, 0), 1.0)
+    own = 1 - _smooth(soft, 0.52, 0.68)  # a clearly light pixel in a dense fold
+    # dense folds touching clearly sheer fabric belong to it; horns and boots have none nearby
+    light = cv2.erode(((area > 0.5) & (inner > 0)).astype(np.uint8), np.ones((5, 5), np.uint8))
+    near = cv2.blur(cv2.dilate(light, np.ones((2 * k + 1, 2 * k + 1), np.uint8)).astype(np.float32), (k, k))
+    return np.maximum(np.maximum(area, own), near * (1 - _smooth(soft, 0.74, 0.86))).astype(np.float32)
+
+
 def flat_background(rgb: np.ndarray, matte: np.ndarray):
     """(colour, spread) of the studio background, measured where the matte is empty along the border."""
     b = max(4, min(rgb.shape[:2]) // 50)
@@ -915,7 +933,8 @@ def sheer_cutout(rgb: np.ndarray, matte: np.ndarray, color: str = "", opacity: i
     d = cv2.cvtColor(I, cv2.COLOR_RGB2LAB) - to_lab(B)
     chroma, hue = np.hypot(d[..., 1], d[..., 2]), np.degrees(np.arctan2(d[..., 2], d[..., 1]))
     room = np.where(I > B, np.maximum(1 - B, 0.05), np.maximum(B, 0.05))
-    a = np.clip((np.abs(I - B) / room).max(2) / max(0.2, 1 - opacity / 100), 0, 1)
+    loss = (np.abs(I - B) / room).max(2)
+    a = np.clip(loss / max(0.2, 1 - opacity / 100), 0, 1)
 
     if color:
         p = to_lab([int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]) - to_lab(B)
@@ -963,6 +982,7 @@ def sheer_cutout(rgb: np.ndarray, matte: np.ndarray, color: str = "", opacity: i
     reach[np.unique(lab[outside])] = True
     reach[0] = False
     w = np.where(reach[lab] & (solid == 0), np.maximum(fabric, plain), 0).astype(np.float32)
+    w *= light_areas(np.clip(loss / 0.72, 0, 1), (w > 0.3) & (m > 0.9))
     w = cv2.GaussianBlur(w, (0, 0), 1.0) * (1 - cv2.GaussianBlur(solid.astype(np.float32), (0, 0), 1.0))
 
     alpha = (w * a + (1 - w) * m) * _smooth(m, 0, 0.15)
