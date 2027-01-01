@@ -7,6 +7,7 @@
   Files that cannot be opened now say why (gone, empty, wrong format) in the banner and preview.
   rembg mattes keep partial transparency (sheer fabric, hair); they were being forced to solid black/white.
   New "See-through fabric" option: solves the real transparency and colour of sheer fabric on a plain background.
+  When it is off and an image looks like it needs it, a banner offers to turn it on and redo those images.
 
 ## 0.15.1
 - Diva page: the figure stands directly on the page with a contact shadow and a mirror-floor reflection; no card,

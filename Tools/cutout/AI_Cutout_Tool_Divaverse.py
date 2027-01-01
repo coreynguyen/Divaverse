@@ -878,6 +878,9 @@ def decontaminate(rgb: np.ndarray, alpha: np.ndarray, r: int = 90) -> np.ndarray
     return (F * 255.0 + 0.5).astype(np.uint8)
 
 
+SHEER_HINT = "see-through fabric was cut out as solid"
+
+
 def _smooth(x, a, b):
     t = np.clip((x - a) / (b - a), 0, 1)
     return t * t * (3 - 2 * t)
@@ -928,7 +931,7 @@ def sheer_cutout(rgb: np.ndarray, matte: np.ndarray, color: str = "", opacity: i
         fabric = 1 - _smooth(chroma, 5, 10)
     else:
         off = np.abs((hue - centre + 180) % 360 - 180)
-        fabric = (1 - _smooth(off, 28, 52)) * _smooth(chroma, 2, 6)
+        fabric = (1 - _smooth(off, 20, 38)) * _smooth(chroma, 2, 6)
 
     # Parts that look like bare background: thin fabric, or a solid white badge / eye / button. Inside
     # thin fabric the surroundings are light; a solid part is ringed by a dense outline.
@@ -965,6 +968,13 @@ def sheer_cutout(rgb: np.ndarray, matte: np.ndarray, color: str = "", opacity: i
     alpha = (w * a + (1 - w) * m) * _smooth(m, 0, 0.15)
     F = np.clip((I - (1 - alpha[..., None]) * B) / np.maximum(alpha[..., None], 1e-3), 0, 1)
     return (F * 255 + 0.5).astype(np.uint8), (alpha * 255 + 0.5).astype(np.uint8), w, ""
+
+
+def has_sheer(rgb: np.ndarray, matte: np.ndarray) -> bool:
+    """True when the matte calls a noticeable amount of see-through looking fabric solid."""
+    _, alpha, w, problem = sheer_cutout(rgb, matte)
+    wrong = (w > 0.5) & (matte > 150) & (alpha < 0.6 * matte)
+    return not problem and wrong.sum() > 0.02 * max(1, int((matte > 150).sum()))
 
 
 def trim_to_content(rgba: np.ndarray, pad: int, threshold: int = 8) -> np.ndarray:
@@ -1403,6 +1413,8 @@ def cut_out(engine: EngineBase, rgb: np.ndarray, opts: Options, keep=(), notes: 
         fg = (sheer_fg * w + fg * (1 - w) + 0.5).astype(np.uint8)
         if problem and notes is not None:
             notes.append(problem)
+    elif notes is not None and SHEER_HINT not in notes and has_sheer(rgb, alpha):
+        notes.append(SHEER_HINT)
     rgb = fg
     rgba = np.dstack((rgb, alpha))
     if opts.trim:
@@ -1488,7 +1500,7 @@ def process_source(engine: EngineBase, src: str, opts: Options, out_dir: str, lo
             if not opts.overwrite:
                 path = unique_path(path)
             try:
-                rgba = cut_out(engine, item.rgb(), opts, keep, notes)
+                rgba = cut_out(engine, item.rgb(), opts, keep, notes if video is None or i == 0 else None)
                 save_rgba(rgba, path, chroma)
                 ok += 1
                 last = path
@@ -2455,7 +2467,7 @@ class App:
     def _made_with(self, o: Options) -> str:
         what = {"rembg": o.model, "birefnet": o.repo or o.variant, "transparent_bg": o.tb_mode,
                 "modnet": o.modnet_ref_size}[o.engine]
-        return f"{ENGINE_TITLES[o.engine].split(' (')[0]} · {what} · {o.post}" + (" · sheer" if o.sheer else "")
+        return ("See-through · " if o.sheer else "") + f"{ENGINE_TITLES[o.engine].split(' (')[0]} · {what} · {o.post}"
 
     def _targets(self) -> tuple:
         """What the main button will do: (rows, label)."""
@@ -2538,6 +2550,14 @@ class App:
                               lambda: self._repair(component), "Install GPU support")
         else:
             self.show_problem(text, self.open_setup if component else None, "Open Setup...")
+
+    def _on_sheer_found(self, rows):
+        def redo():
+            self.V["sheer"].set(True)
+            self.start([i for i in self.order if i in set(rows)])
+
+        self.show_problem(f"{len(rows)} image(s) seem to have see-through fabric that came out solid. "
+                          "This turns on 'See-through fabric' and cuts them out again.", redo, "Turn on and redo")
 
     def _on_ready(self, devices, models):
         self.ready = True
@@ -2808,6 +2828,7 @@ class App:
         written = failed = 0
         left = list(todo)
         reasons = []  # (source name, why)
+        sheer = []  # rows that look like they need the see-through option
         try:
             self._post("status", "Loading model...")
             engine = self.cache.get(opts, log=self.log)
@@ -2838,7 +2859,9 @@ class App:
                     ok, bad, last, total = process_source(engine, e.path, opts, out_dir, log=self.log, progress=progress,
                                                           cancel=self.cancel, counter=counter, claimed=self.claimed,
                                                           errors=errors, keep=tuple(e.keep), notes=notes)
-                    if notes:
+                    if SHEER_HINT in notes:
+                        sheer.append(e.iid)
+                    elif notes:
                         self.log(f"[sheer] {os.path.basename(e.path)}: {notes[0]}")
                         self._post("problem", f"{os.path.basename(e.path)}: {notes[0]}", "")
                     if counter:
@@ -2861,6 +2884,8 @@ class App:
                     self.log(f"[failed] {e.path}: {exc}")
                     self._post("row", e.iid, "failed", "Failed", "", "", "")
                 left.remove(e)
+            if sheer and not reasons:
+                self._post("sheer_found", sheer)
             if reasons:
                 more = f"  (and {len(reasons) - 1} more; select a row to see its reason)" if len(reasons) > 1 else ""
                 self._post("problem", f"{reasons[0][0]}: {reasons[0][1]}{more}", "")
