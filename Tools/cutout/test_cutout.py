@@ -76,6 +76,10 @@ def test_unreadable_sources_say_why(app,tmp_path):
     assert "no longer at" in app.banner_text.cget("text") and app.banner.winfo_ismapped()
     assert "no longer at" in app.preview.texts[0] and "no longer at" in app.preview.texts[1]
     assert "AVIF" in app.entries[app.order[1]].error
+def test_rembg_matte_is_not_thresholded(monkeypatch):
+    import types
+    seen={}; monkeypatch.setitem(sys.modules,"rembg",types.SimpleNamespace(remove=lambda im,**k:(seen.update(k),im.convert("L"))[1]))
+    M.RembgEngine().matte(np.zeros((4,4,3),np.uint8)); assert not seen.get("post_process_mask")
 def test_pick():
     store=r"C:\Program Files\WindowsApps\PythonSoftwareFoundation.Python.3.10_x\python.exe"; reg=r"C:\Users\me\AppData\Local\Programs\Python\Python310\python.exe"
     ok=lambda p:{"core":True}

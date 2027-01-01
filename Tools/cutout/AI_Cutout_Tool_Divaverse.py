@@ -1030,7 +1030,8 @@ class RembgEngine(EngineBase):
 
     def matte(self, rgb):
         from rembg import remove
-        m = remove(Image.fromarray(rgb), session=self.session, only_mask=True, post_process_mask=True)
+        # not post_process_mask: it thresholds the matte at 127, which makes sheer fabric and hair solid or gone
+        m = remove(Image.fromarray(rgb), session=self.session, only_mask=True)
         return np.asarray(m.convert("L")).copy()
 
     def device_info(self):
