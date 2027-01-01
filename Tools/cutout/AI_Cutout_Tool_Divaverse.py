@@ -14,6 +14,8 @@ Engines (install what you want to use; missing ones are shown as unavailable):
                   Portrait / Dynamic, plus BRIA RMBG-2.0 (same architecture; NON-COMMERCIAL licence,
                   gated: accept the terms on Hugging Face and `huggingface-cli login` first)
   transparent_bg  pip install transparent-background
+  corridorkey     CorridorKey 2.0 by Corridor Digital, for pictures on a GREEN or BLUE background. Installed
+                  by Setup into its own folder with its own Python; nothing of it ships with this tool.
   modnet          MODNet repo + checkpoint (PyTorch); portrait matting, good on video
 
 Setup:            the Setup button in the window picks which Python to use and installs all of the above.
@@ -181,6 +183,7 @@ COMPONENTS = {
     "torch": "PyTorch with CUDA",
     "transparent_bg": "transparent-background (InSPyReNet)",
     "birefnet": "BiRefNet / RMBG-2.0",
+    "corridorkey": "CorridorKey 2.0 (green / blue screen)",
 }
 
 
@@ -209,9 +212,251 @@ def pip_steps(name: str, dists: dict, has_cudnn9: bool, py=sys.version_info) -> 
     raise ValueError(name)
 
 
+CK_WORKER = r'''"""Divaverse cutout tool: keeps CorridorKey 2.0 (https://github.com/nikopueringer/CorridorKey2.0) loaded and
+keys single images. Runs in CorridorKey's own Python. One JSON request per stdin line, one JSON reply per
+stdout line; images travel as .npy files. Ends when stdin closes."""
+import json
+import os
+import sys
+import traceback
+
+replies = os.fdopen(os.dup(1), "w", encoding="utf-8", buffering=1)
+os.dup2(2, 1)  # everything the libraries print goes to stderr (shown in the tool's log)
+sys.stdout = sys.stderr
+os.environ["HF_HUB_OFFLINE"] = os.environ["TRANSFORMERS_OFFLINE"] = "1"
+sys.path.insert(0, sys.argv[1])
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from corridorkey import runtime as rt
+from corridorkey.video_io import ceil_to_multiple, preprocess_video_frame_views
+
+
+class Keyer:
+    def __init__(self, package_root):
+        if not torch.cuda.is_available():
+            raise RuntimeError("CorridorKey needs an NVIDIA GPU, and its PyTorch cannot see one. Update the NVIDIA driver.")
+        self.model = rt.load_model(rt.RuntimePaths.from_package(package_root), device="cuda")
+        self.low_vram = False
+        self.parts = ("foundations", "stage1", "stage2")
+
+    def place(self, *wanted):
+        for name in self.parts:
+            part = getattr(self.model, name)
+            part.cuda() if name in wanted or not self.low_vram else part.cpu()
+        if self.low_vram:
+            torch.cuda.empty_cache()
+
+    def key(self, bgr):
+        try:
+            return self._key(bgr)
+        except torch.OutOfMemoryError:
+            if self.low_vram:
+                raise
+            print("[corridorkey] out of video memory; retrying in low-memory mode")
+        self.low_vram = True
+        torch.cuda.empty_cache()
+        rt.configure_low_vram_inference(self.model, rt.InferenceConfig(low_vram=True))
+        return self._key(bgr)
+
+    @torch.no_grad()
+    def _key(self, bgr):
+        """Same steps as corridorkey.runtime.run_inference for a one-frame clip without a hint."""
+        m, (h, w) = self.model, bgr.shape[:2]
+        H, W = ceil_to_multiple(h, 128), ceil_to_multiple(w, 128)
+        left, top = (W - w) // 2, (H - h) // 2
+        meta = {"shape_hw": (H, W), "model_native_hw": (h, w), "output_hw": (h, w),
+                "pad": (left, W - w - left, top, H - h - top)}
+        rgb, display, _ = preprocess_video_frame_views(bgr, meta, need_model=True)
+        rgb, display = rgb[None, None].cuda(), display[None, None].cuda()
+        auto = lambda: torch.autocast("cuda", dtype=torch.bfloat16)
+
+        self.place("foundations")
+        f = m.foundations
+        motion = None
+        if f.rvm is not None:
+            small = F.interpolate(display[0].float(), size=(H // 4, W // 4), mode="bilinear", align_corners=False)
+            with auto():
+                motion, _ = f.rvm(small[None].clamp(0, 1), state=None)
+            stat = lambda t: t.view(1, 1, -1, 1, 1).float()
+            motion = (motion.float() - stat(f.rvm_mean)) / stat(f.rvm_std).clamp(min=1e-6)
+            motion = motion.half().float()  # their pipeline stores these features as float16
+        radio, moge = rt._build_foundation_inputs(display)
+        with auto():
+            feats = f(rgb_cradio=radio[0], rgb_moge=moge[0])
+        radio = feats["cradio"][None] if "cradio" in feats else None
+
+        self.place("stage1")
+        hint = torch.zeros(1, 1, 1, H, W, dtype=torch.bfloat16, device=rgb.device)
+        quality = torch.full((1, 1), -1.0, dtype=torch.bfloat16, device=rgb.device)  # "find the subject yourself"
+        with auto():
+            baton = m.stage1(rgb, hint, feats["moge"][None], cradio_feat=radio, rvm_feat=motion, t_stride=1.0,
+                             hint_quality=quality)["baton"].float().half().float()
+        del feats, radio, moge, motion, hint
+
+        self.place("stage2")
+        with auto():
+            logits = m.stage2(rgb, baton)
+        logits = logits[0] if isinstance(logits, tuple) else logits
+        out = rt._render_predictions_torch(meta, {"alpha", "fg"}, None, logits[0])
+        return np.dstack([out["fg"][0], out["alpha"][0][..., :1]])  # uint16 B, G, R, straight alpha
+
+
+def main():
+    try:
+        keyer = Keyer(sys.argv[1])
+        replies.write(json.dumps({"ok": True, "gpu": torch.cuda.get_device_name(0)}) + "\n")
+    except BaseException as e:
+        traceback.print_exc()
+        replies.write(json.dumps({"ok": False, "error": str(e) or type(e).__name__}) + "\n")
+        return 1
+    if "--test" in sys.argv:  # a grey disc on green: proves model, weights and GPU work together
+        import time
+        img = np.full((512, 512, 3), (64, 177, 0), np.uint8)
+        yy, xx = np.mgrid[0:512, 0:512]
+        img[np.hypot(yy - 256, xx - 256) < 120] = 128
+        t0 = time.time()
+        alpha = keyer.key(img)[..., 3] / 65535
+        good = alpha[256, 256] > 0.9 and alpha[20, 20] < 0.1
+        print(f"CorridorKey test: {'OK' if good else 'UNEXPECTED RESULT'}  subject {alpha[256, 256]:.2f}, "
+              f"background {alpha[20, 20]:.2f}, {time.time() - t0:.1f} s on {torch.cuda.get_device_name(0)}")
+        return 0 if good else 1
+    for line in sys.stdin:
+        try:
+            req = json.loads(line)
+            np.save(req["output"], keyer.key(np.load(req["input"])))
+            replies.write(json.dumps({"ok": True}) + "\n")
+        except Exception as e:
+            traceback.print_exc()
+            replies.write(json.dumps({"ok": False, "error": str(e) or type(e).__name__}) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+# CorridorKey needs Python 3.11+ and its own torch, so it lives apart from this tool's Python. The commit
+# is pinned because the worker calls functions inside it.
+CK_COMMIT = "485f5e9ab759ead6138cc990776184b59d6ea971"
+CK_ZIP = f"https://codeload.github.com/nikopueringer/CorridorKey2.0/zip/{CK_COMMIT}"
+CK_UTILS3D = "https://github.com/EasternJournalist/utils3d/archive/83bfa5bda008803f6521ce9547f94023b8afeddd.zip"
+CK_TORCH = ["torch==2.9.1", "torchvision==0.24.1", "--index-url", "https://download.pytorch.org/whl/cu128"]
+CK_TERMS = ("CorridorKey 2.0 is made by Corridor Digital and downloaded from them, not part of this tool.\n\n"
+            "- Free to use, also for commercial images. What you make with it is yours.\n"
+            "- You may not sell it, charge for access to it, or offer it as a paid service.\n"
+            "- Companies with over US$20 million revenue need a paid seat.\n"
+            "- It also downloads models from NVIDIA, Microsoft and Google under their own licences.\n\n"
+            "Full terms: github.com/nikopueringer/CorridorKey2.0 (LICENSE)")
+
+
+def ck_dir() -> Path:
+    return STATE_DIR / "corridorkey2"
+
+
+def ck_python() -> Path:
+    return ck_dir() / "venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+
+
+def ck_installed() -> bool:
+    try:
+        done = json.loads((ck_dir() / "installed.json").read_text(encoding="utf-8"))
+        return done.get("commit") == CK_COMMIT and ck_python().exists()
+    except Exception:
+        return False
+
+
+def ck_write_worker() -> Path:
+    path = ck_dir() / "worker.py"
+    if not path.exists() or path.read_text(encoding="utf-8") != CK_WORKER:
+        path.write_text(CK_WORKER, encoding="utf-8")
+    return path
+
+
+def install_corridorkey() -> int:
+    """Download CorridorKey, a private Python, its packages and models. Safe to run again after a failure:
+    finished downloads are kept."""
+    import shutil
+    import urllib.request
+    import zipfile
+    root = ck_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "installed.json").unlink(missing_ok=True)
+    free = shutil.disk_usage(root).free / 2**30
+    print(f"Folder : {root}  ({free:.0f} GB free)\n\n{CK_TERMS}\n")
+    if free < 20:
+        print("This needs about 20 GB of free space while installing.")
+        return 1
+
+    def step(title, cmd, **env):
+        print(f"\n== {title}\n> {subprocess.list2cmdline([str(c) for c in cmd])}\n", flush=True)
+        return subprocess.call([str(c) for c in cmd], env={**os.environ, **env})
+
+    src = root / "src"
+    if not (src / ".commit").exists() or (src / ".commit").read_text() != CK_COMMIT:
+        print("== CorridorKey source", flush=True)
+        part, tmp = root / "src.zip", root / "src_new"
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            urllib.request.urlretrieve(CK_ZIP, part)
+            with zipfile.ZipFile(part) as z:
+                z.extractall(tmp)
+        except Exception as e:
+            print(f"Download failed: {e}")
+            return 1
+        new = next(tmp.iterdir())
+        if not (new / "corridorkey" / "runtime.py").is_file():
+            print("The download does not look like CorridorKey.")
+            return 1
+        for keep in ("weights", "vfms"):  # models already downloaded for an earlier version
+            if (src / keep).is_dir():
+                shutil.copytree(src / keep, new / keep, dirs_exist_ok=True, copy_function=shutil.move)
+        shutil.rmtree(src, ignore_errors=True)
+        shutil.move(str(new), str(src))
+        shutil.rmtree(tmp, ignore_errors=True)
+        part.unlink()
+        (src / ".commit").write_text(CK_COMMIT)
+
+    # uv fetches Python 3.12 and installs packages; everything it writes stays inside `root`
+    tools = root / "tools"
+    if step("Installer", [sys.executable, "-m", "pip", "install", "--quiet", "--upgrade", "--target", tools, "uv"]):
+        return 1
+    uv = next((p for p in (tools / "bin" / "uv.exe", tools / "Scripts" / "uv.exe", tools / "bin" / "uv") if p.exists()), None)
+    if uv is None:
+        print("uv was not installed where expected.")
+        return 1
+    env = {"UV_PYTHON_INSTALL_DIR": str(root / "python"), "UV_CACHE_DIR": str(root / "cache"), "UV_LINK_MODE": "copy",
+           "HF_HOME": str(root / "hf"), "HF_HUB_DISABLE_SYMLINKS_WARNING": "1", "PYTHONUTF8": "1", "PYTHONPATH": "", "PYTHONHOME": ""}
+    env = {k: v for k, v in env.items() if v}
+    for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):  # would leak the other Pythons into this one
+        os.environ.pop(name, None)
+    if not ck_python().exists() and step("Python 3.12 (private copy)", [uv, "venv", "--python", "3.12", root / "venv"], **env):
+        return 1
+    if step("PyTorch for NVIDIA GPUs (about 3 GB)", [uv, "pip", "install", "--python", ck_python(), *CK_TORCH], **env):
+        return 1
+    reqs = root / "requirements.txt"  # utils3d from a zip, so git is not needed
+    lines = (src / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    reqs.write_text("\n".join(f"utils3d @ {CK_UTILS3D}" if ln.startswith("utils3d") else ln for ln in lines
+                              if ln.strip()) + "\n", encoding="utf-8")
+    if step("Other packages", [uv, "pip", "install", "--python", ck_python(), "-r", reqs], **env):
+        return 1
+    if step("Models (about 5 GB)", [ck_python(), src / "scripts" / "download_weights.py"], **env):
+        return 1
+    if step("Test on your GPU", [ck_python(), ck_write_worker(), src, "--test"], **env):
+        print("\nEverything was downloaded, but the test failed. The messages above say why.")
+        return 1
+    (root / "installed.json").write_text(json.dumps({"commit": CK_COMMIT}), encoding="utf-8")
+    shutil.rmtree(root / "cache", ignore_errors=True)
+    print("\nCorridorKey is ready. Pick it under Method.")
+    return 0
+
+
 def run_repair(name: str) -> int:
     """Runs in its own console with the GUI closed (Windows cannot replace DLLs that are in use)."""
     import tempfile
+    if name == "corridorkey":
+        return install_corridorkey()
     dists = installed_dists()
     lib = torch_lib_dir()
     has9 = bool(lib) and os.path.isfile(os.path.join(lib, "cudnn64_9.dll"))
@@ -1069,6 +1314,9 @@ class EngineBase:
     def device_info(self) -> str:
         return "?"
 
+    def close(self):
+        """Release what garbage collection cannot (a helper process)."""
+
 
 def _importable(*mods) -> bool:
     return all(importlib.util.find_spec(m) is not None for m in mods)
@@ -1352,12 +1600,118 @@ class MODNetEngine(EngineBase):
         return f"MODNet ({self._device})"
 
 
-ENGINES = {e.name: e for e in (RembgEngine, BiRefNetEngine, TransBgEngine, MODNetEngine)}
+def screen_colour(rgb: np.ndarray) -> str:
+    """'green', 'blue' or '' from the picture's border."""
+    b = max(2, min(rgb.shape[:2]) // 50)
+    edge = np.concatenate([rgb[:b].reshape(-1, 3), rgb[:, :b].reshape(-1, 3), rgb[:, -b:].reshape(-1, 3)])
+    r, g, bl = np.median(edge, axis=0)
+    return "green" if g > 60 and g > 1.3 * max(r, bl) else "blue" if bl > 60 and bl > 1.3 * max(r, g) else ""
+
+
+def despill(fg: np.ndarray, screen: str, strength: float) -> np.ndarray:
+    """Move screen colour beyond the average of the other two channels into them (as CorridorKey does for
+    green; here for blue screens too)."""
+    if not screen or strength <= 0:
+        return fg
+    c = 1 if screen == "green" else 2
+    others = [i for i in range(3) if i != c]
+    f = fg.astype(np.float32)
+    spill = np.maximum(0, f[..., c] - f[..., others].mean(-1)) * strength
+    f[..., c] -= spill
+    for i in others:
+        f[..., i] += spill / 2
+    return np.clip(f + 0.5, 0, 255).astype(np.uint8)
+
+
+class CorridorKeyEngine(EngineBase):
+    """CorridorKey 2.0 in its own Python, kept loaded in a helper process. It returns the unmixed foreground
+    colour as well as alpha, so the matte clean-up and fringe removal of the other engines are not used."""
+    name, label = "corridorkey", "CorridorKey 2.0 (Corridor Digital)"
+    requires = "install it from the Setup window"
+
+    @classmethod
+    def available(cls):
+        return ck_installed()
+
+    def __init__(self):
+        import tempfile
+        self.proc = None
+        self.gpu = ""
+        self.tmp = tempfile.TemporaryDirectory(prefix="divaverse_ck_", ignore_cleanup_errors=True)
+
+    def load(self, device, log=print, **_):
+        import atexit
+        gpu = device.split(":")[1] if device.startswith("cuda") else "0"  # this tool's own torch may be CPU-only
+        log("[corridorkey] loading (about 5 GB, the first time is slow)...")
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")}
+        env.update(CUDA_VISIBLE_DEVICES=gpu, PYTHONUTF8="1", PYTHONUNBUFFERED="1")
+        self.proc = subprocess.Popen(
+            [str(ck_python()), str(ck_write_worker()), str(ck_dir() / "src")], env=env, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+            creationflags=0x08000000 if sys.platform == "win32" else 0)  # CREATE_NO_WINDOW
+        atexit.register(self.close)
+        err = self.proc.stderr
+
+        def pump():
+            for line in err:
+                if line.strip():
+                    log("[corridorkey] " + line.rstrip())
+
+        threading.Thread(target=pump, daemon=True).start()
+        try:
+            self.gpu = self._reply()["gpu"]
+        except Exception:
+            self.close()
+            raise
+        log("[corridorkey] ready")
+
+    def _reply(self) -> dict:
+        line = self.proc.stdout.readline()
+        if not line:
+            raise RuntimeError(f"CorridorKey stopped unexpectedly (exit code {self.proc.wait(10)}). The log says why.")
+        reply = json.loads(line)
+        if not reply["ok"]:
+            raise RuntimeError("CorridorKey: " + reply["error"])
+        return reply
+
+    def key(self, rgb: np.ndarray) -> tuple:
+        """(straight foreground uint8 RGB, alpha uint8)."""
+        if self.proc is None or self.proc.poll() is not None:
+            raise RuntimeError("CorridorKey is no longer running. Start again to reload it.")
+        src, dst = os.path.join(self.tmp.name, "in.npy"), os.path.join(self.tmp.name, "out.npy")
+        np.save(src, rgb[..., ::-1])
+        self.proc.stdin.write(json.dumps({"input": src, "output": dst}) + "\n")
+        self.proc.stdin.flush()
+        self._reply()
+        out = (np.load(dst).astype(np.float32) / 257 + 0.5).astype(np.uint8)
+        return out[..., 2::-1].copy(), out[..., 3].copy()
+
+    def matte(self, rgb):
+        return self.key(rgb)[1]
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def close(self):
+        proc, self.proc = self.proc, None
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(10)
+        self.tmp.cleanup()
+
+    def device_info(self):
+        return f"CorridorKey 2.0 ({self.gpu})"
+
+
+ENGINES = {e.name: e for e in (RembgEngine, BiRefNetEngine, TransBgEngine, MODNetEngine, CorridorKeyEngine)}
 
 
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
 #  PROCESSING PIPELINE
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
+SPILL_LEVELS = {"Off": 0.0, "Normal": 0.5, "Strong": 1.0}
+
+
 @dataclass
 class Options:
     engine: str = "rembg"
@@ -1382,6 +1736,7 @@ class Options:
     suffix: str = ""                          # appended to kept names (e.g. "_cut")
     overwrite: bool = True
     stabilize: bool = True                    # video: use calibrated wall markers
+    spill: str = "Normal"                     # corridorkey: SPILL_LEVELS key
     start_on_add: bool = False                # GUI: start without pressing the button. Off by default; not named
                                               # auto_process so an old settings file cannot switch it on
     geometry: str = ""                        # GUI: window size and position
@@ -1415,12 +1770,12 @@ class EngineCache:
     def get(self, opts: Options, log=print) -> EngineBase:
         key = (opts.engine, opts.resolved_device(), json.dumps(opts.engine_opts(), sort_keys=True))
         with self.lock:
-            if self.engine is not None and self.key == key:
+            if self.engine is not None and self.key == key and getattr(self.engine, "alive", lambda: True)():
                 return self.engine
             cls = ENGINES[opts.engine]
             if not cls.available():
                 raise RuntimeError(f"{cls.label} is not installed: {cls.requires}")
-            self.engine = self.key = None
+            self.close()
             if "torch" in sys.modules:  # give the previous model's VRAM back before loading the next
                 import gc
                 gc.collect()
@@ -1430,9 +1785,24 @@ class EngineCache:
             self.engine, self.key = eng, key
             return eng
 
+    def close(self):
+        engine, self.engine, self.key = self.engine, None, None
+        if engine is not None:
+            engine.close()
+
 
 def cut_out(engine: EngineBase, rgb: np.ndarray, opts: Options, keep=(), notes: list | None = None) -> np.ndarray:
     """rgb (HxWx3 uint8) -> rgba (HxWx4 uint8): matte, edge cleanup, fringe removal, trim."""
+    if isinstance(engine, CorridorKeyEngine):
+        screen = screen_colour(rgb)
+        if not screen and notes is not None:
+            notes.append("CorridorKey expects a green or blue background and this image does not have one. Check the "
+                         "result, or use another method with 'See-through fabric'.")
+        fg, alpha = engine.key(rgb)
+        if len(np.unique(alpha)) == 1:
+            raise RuntimeError("CorridorKey found no subject in this image")
+        rgba = np.dstack((despill(fg, screen, SPILL_LEVELS.get(opts.spill, 0.5)), alpha))
+        return trim_to_content(rgba, opts.pad) if opts.trim else rgba
     alpha = engine.matte(rgb)
     if alpha.shape[:2] != rgb.shape[:2]:
         alpha = cv2.resize(alpha, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
@@ -1856,14 +2226,17 @@ ENGINE_TITLES = {
     "birefnet": "BiRefNet / RMBG-2.0",
     "modnet": "MODNet (portraits)",
     "rembg": "rembg (many models)",
+    "corridorkey": "CorridorKey 2.0 (green / blue screen)",
 }
 ENGINE_HINTS = {
     "transparent_bg": "General purpose: whole figures, props, video.",
     "birefnet": "Fine detail. Matting variants keep soft hair edges.",
     "modnet": "Real people only, fast. Tails, wings and props are often lost.",
     "rembg": "ONNX models, including one for anime / drawn characters.",
+    "corridorkey": "Only for pictures on green or blue. Best for sheer fabric and hair. Video is keyed frame by frame.",
 }
-ENGINE_COMPONENT = {"transparent_bg": "transparent_bg", "birefnet": "birefnet", "rembg": "rembg_gpu", "modnet": "torch"}
+ENGINE_COMPONENT = {"transparent_bg": "transparent_bg", "birefnet": "birefnet", "rembg": "rembg_gpu", "modnet": "torch",
+                    "corridorkey": "corridorkey"}
 DEVICE_AUTO = "Automatic (GPU if available)"
 PREVIEW_BACKS = {"Checker": None, "Black": (0, 0, 0), "White": (255, 255, 255), "Magenta": (255, 0, 255)}
 
@@ -2315,11 +2688,12 @@ class App:
         self.install_btn.grid(row=3, column=1, sticky="w", pady=self.px(4))
         self.eng_opts = ttk.Frame(f, style="Panel.TFrame")
         self.eng_opts.grid(row=4, column=0, columnspan=2, sticky="ew")
-        self._combo(f, "Edge cleanup", V["post"], list(POST_LABELS), 5)
-        ttk.Checkbutton(f, text="Remove background colour from edges", variable=V["decontaminate"]).grid(
-            row=6, column=1, sticky="w")
+        self.post_cb = self._combo(f, "Edge cleanup", V["post"], list(POST_LABELS), 5)
+        self.decon_cb = ttk.Checkbutton(f, text="Remove background colour from edges", variable=V["decontaminate"])
+        self.decon_cb.grid(row=6, column=1, sticky="w")
         self.device_cb = self._combo(f, "Run on", self.device_title, [DEVICE_AUTO], 7)
-        ttk.Checkbutton(f, text="See-through fabric (plain background)", variable=V["sheer"]).grid(row=8, column=1, sticky="w")
+        self.sheer_cb = ttk.Checkbutton(f, text="See-through fabric (plain background)", variable=V["sheer"])
+        self.sheer_cb.grid(row=8, column=1, sticky="w")
         self.sheer_box = sh = ttk.Frame(f, style="Panel.TFrame")
         sh.grid(row=9, column=1, sticky="ew")
         self.sheer_swatch = self.tk.Label(sh, width=8, font=("Segoe UI", 9), relief="flat")
@@ -2408,6 +2782,8 @@ class App:
             ttk.Label(p, text="Optional Hugging Face id", style="Muted.TLabel").grid(row=2, column=1, sticky="w")
         elif e == "transparent_bg":
             self._combo(p, "Mode", V["tb_mode"], TransBgEngine.MODES, 0)
+        elif e == "corridorkey":
+            self._combo(p, "Spill removal", V["spill"], list(SPILL_LEVELS), 0)
         elif e == "modnet":
             self._combo(p, "Detail size", V["modnet_ref_size"], ["256", "512", "768", "1024"], 0)
             self._path_field(p, "MODNet folder", V["modnet_repo"], 1, folder=True)
@@ -2490,7 +2866,11 @@ class App:
         if not re.fullmatch(r"#[0-9a-fA-F]{6}", o.sheer_color):
             o.sheer_color = ""
         self.sheer_swatch.config(text="" if o.sheer_color else "auto", bg=o.sheer_color or THEME["entry"], fg=THEME["muted"])
-        if o.sheer:
+        own_edges = o.engine == "corridorkey"  # it returns finished edges and colour
+        self.post_cb.config(state="disabled" if own_edges else "readonly")
+        for cb in (self.decon_cb, self.sheer_cb):
+            cb.config(state="disabled" if own_edges else "normal")
+        if o.sheer and not own_edges:
             self.sheer_box.grid()
         else:
             self.sheer_box.grid_remove()
@@ -2499,7 +2879,9 @@ class App:
 
     def _made_with(self, o: Options) -> str:
         what = {"rembg": o.model, "birefnet": o.repo or o.variant, "transparent_bg": o.tb_mode,
-                "modnet": o.modnet_ref_size}[o.engine]
+                "modnet": o.modnet_ref_size, "corridorkey": f"spill {o.spill.lower()}"}[o.engine]
+        if o.engine == "corridorkey":
+            return f"CorridorKey 2.0 · {what}"
         return ("See-through · " if o.sheer else "") + f"{ENGINE_TITLES[o.engine].split(' (')[0]} · {what} · {o.post}"
 
     def _targets(self) -> tuple:
@@ -2984,6 +3366,9 @@ class App:
         for name, cls in (("transparent_bg", TransBgEngine), ("birefnet", BiRefNetEngine)):
             a = cls.available()
             states.append((name, a, "Installed" if a else "Not installed"))
+        a = ck_installed()
+        states.append(("corridorkey", a, "Installed, separate from the Pythons above" if a else
+                       "Not installed. About 9 GB to download; gets its own folder and Python"))
         return states
 
     def _on_pythons(self, win, frame, rows):
@@ -3019,6 +3404,11 @@ class App:
             self.on_close()
 
     def _repair(self, name):
+        if name == "corridorkey":
+            from tkinter import messagebox
+            if not messagebox.askokcancel("Install CorridorKey 2.0", CK_TERMS + "\n\nDownload about 9 GB and install it?",
+                                          parent=self.setup_win or self.root):
+                return
         if self._idle(lambda: self._repair(name)):
             self._save()
             spawn_self(console_python(sys.executable), "--repair", name)
@@ -3041,6 +3431,10 @@ class App:
         self._sync()
         self._save()
         self.cancel.set()
+        if self.worker is None:
+            self.cache.close()
+        elif self.cache.engine is not None:  # mid-run: the helper process must not outlive the window
+            self.cache.engine.close()
         self.root.destroy()
 
     def run(self):

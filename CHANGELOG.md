@@ -10,6 +10,8 @@
   When it is off and an image looks like it needs it, a banner offers to turn it on and redo those images.
   Solid parts in the fabric's colour (horns, lined sleeves, shiny boots) no longer turn slightly transparent.
   Reflections on black boots and satin ribbons are no longer mistaken for thin fabric.
+  New method: CorridorKey 2.0 for pictures on green or blue. Setup downloads it from Corridor Digital into its own
+  folder with its own Python; none of it is in this repository.
 
 ## 0.15.1
 - Diva page: the figure stands directly on the page with a contact shadow and a mirror-floor reflection; no card,
