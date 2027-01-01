@@ -102,6 +102,9 @@ def test_sheer_gui_pick_and_keep(app,tmp_path):
     app.pick_fabric(); c.event_generate("<ButtonPress-1>",**at(60,80)); app.root.update(); assert app.opts.sheer_color=="#%02x%02x%02x"%tuple(I[80,60])
     app.pick_solid(); c.event_generate("<ButtonPress-1>",**at(60,80)); app.root.update(); e=app.entries[app.order[0]]; assert abs(e.keep[0][0]-.2)<.02
     app.reset_solid(); app.V["post"].set("None"); app.run_clicked(); spin(app,8,idle(app)); out=np.asarray(Image.open(e.output)); assert e.made_with.startswith("See-through")
+def test_sheer_leaves_solid_parts_in_fabric_colour():
+    I,m,_=sheer_scene(); I[5:45,60:140]=(125,85,150); m[5:45,60:140]=255  # solid horn in the veil's own hue
+    a=M.sheer_cutout(I,m)[1]; assert a[10:40,70:130].min()>250 and a[80,60]<120
 def test_sheer_offer(app,tmp_path):
     I,m,_=sheer_scene(); I[100:130,170:200]=(240,150,175); p=tmp_path/"v.png"; Image.fromarray(I).save(p)
     assert M.has_sheer(I,m) and M.sheer_cutout(I,m)[1][115,185]>250  # pink patch stays solid beside purple fabric
