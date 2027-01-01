@@ -878,6 +878,95 @@ def decontaminate(rgb: np.ndarray, alpha: np.ndarray, r: int = 90) -> np.ndarray
     return (F * 255.0 + 0.5).astype(np.uint8)
 
 
+def _smooth(x, a, b):
+    t = np.clip((x - a) / (b - a), 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def flat_background(rgb: np.ndarray, matte: np.ndarray):
+    """(colour, spread) of the studio background, measured where the matte is empty along the border."""
+    b = max(4, min(rgb.shape[:2]) // 50)
+    edge = np.ones(matte.shape, bool)
+    edge[b:-b, b:-b] = False
+    px = rgb[edge & (matte < 5)]
+    if len(px) < 50:
+        return None, 0.0
+    med = np.median(px, axis=0)
+    return med, float(np.percentile(np.abs(px - med).max(1), 75))
+
+
+def sheer_cutout(rgb: np.ndarray, matte: np.ndarray, color: str = "", opacity: int = 28, keep=()):
+    """Recover real transparency of sheer fabric shot on a flat, known background.
+
+    A matte model finds the silhouette but calls sheer fabric solid, with the background baked into its
+    colour. With background B known, a pixel I = a*F + (1-a)*B is solved for the fabric's alpha and true
+    colour F by assuming full-density fabric removes (100 - opacity)% of the light. It applies only to
+    pixels of the fabric's hue, so skin (also behind the fabric) keeps the model's alpha.
+    Returns (fg uint8, alpha uint8, weight float 0..1, problem text)."""
+    none = np.zeros(matte.shape, np.float32)
+    bg, spread = flat_background(rgb, matte)
+    if bg is None or spread > 14:
+        return rgb, matte, none, "Sheer fabric needs a plain single-colour background; this image does not have one."
+    I, B, m = rgb.astype(np.float32) / 255, (bg / 255).astype(np.float32), matte.astype(np.float32) / 255
+    to_lab = lambda c: cv2.cvtColor(np.float32(c).reshape(1, 1, 3), cv2.COLOR_RGB2LAB)[0, 0]
+    d = cv2.cvtColor(I, cv2.COLOR_RGB2LAB) - to_lab(B)
+    chroma, hue = np.hypot(d[..., 1], d[..., 2]), np.degrees(np.arctan2(d[..., 2], d[..., 1]))
+    room = np.where(I > B, np.maximum(1 - B, 0.05), np.maximum(B, 0.05))
+    a = np.clip((np.abs(I - B) / room).max(2) / max(0.2, 1 - opacity / 100), 0, 1)
+
+    if color:
+        p = to_lab([int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]) - to_lab(B)
+        neutral, centre = math.hypot(p[1], p[2]) < 6, math.degrees(math.atan2(p[2], p[1]))
+    else:  # most common hue among light, clearly tinted pixels, ignoring skin tones
+        c = (m > 0.3) & (a > 0.08) & (a < 0.6) & (chroma > 7) & ~((hue > 10) & (hue < 85))
+        if c.sum() < 0.002 * max(1, int((m > 0.3).sum())):
+            return rgb, matte, none, "No sheer fabric found automatically. Use 'Pick fabric' and click on it."
+        hist = np.histogram(hue[c], 72, (-180, 180), weights=chroma[c])[0]
+        hist = sum(np.roll(hist, s) for s in (-2, -1, 0, 1, 2))
+        neutral, centre = False, -177.5 + 5 * int(hist.argmax())
+    if neutral:  # black / grey / white fabric: lack of colour is the criterion
+        fabric = 1 - _smooth(chroma, 5, 10)
+    else:
+        off = np.abs((hue - centre + 180) % 360 - 180)
+        fabric = (1 - _smooth(off, 28, 52)) * _smooth(chroma, 2, 6)
+
+    # Parts that look like bare background: thin fabric, or a solid white badge / eye / button. Inside
+    # thin fabric the surroundings are light; a solid part is ringed by a dense outline.
+    plain = (chroma < 6) & (a < 0.25)
+    solid = np.zeros(matte.shape, np.uint8)
+    ring_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    n, lab, st, _ = cv2.connectedComponentsWithStats((plain & (m > 0.5)).astype(np.uint8), connectivity=4)
+    for i in range(1, n):
+        x, y, w, h, area = st[i]
+        if area < 12:
+            continue
+        sl = np.s_[max(0, y - 4):y + h + 4, max(0, x - 4):x + w + 4]
+        part = (lab[sl] == i).astype(np.uint8)
+        ring = (cv2.dilate(part, ring_k) > 0) & (part == 0)
+        if not (m[sl][ring] < 0.5).any() and np.median(a[sl][ring]) > 0.5:
+            solid[sl] |= cv2.dilate(part, ring_k)
+    for u, v in keep:  # 'Keep solid' clicks, as fractions of the image: protect the part of that colour
+        seed = (min(rgb.shape[1] - 1, int(u * rgb.shape[1])), min(rgb.shape[0] - 1, int(v * rgb.shape[0])))
+        fill = np.zeros((rgb.shape[0] + 2, rgb.shape[1] + 2), np.uint8)
+        cv2.floodFill(rgb.copy(), fill, seed, 0, (9, 9, 9), (9, 9, 9), 4 | cv2.FLOODFILL_MASK_ONLY | (1 << 8))
+        solid |= cv2.dilate(fill[1:-1, 1:-1], ring_k)
+
+    # thin fabric must connect to the outside through other fabric; anything enclosed stays as it was
+    outside = m < 0.02
+    outside[[0, -1]] = outside[:, [0, -1]] = True
+    path = (((fabric > 0.3) | plain) & (a < 0.95) & (solid == 0)) | outside
+    n, lab = cv2.connectedComponents(cv2.morphologyEx(path.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)))
+    reach = np.zeros(n, bool)
+    reach[np.unique(lab[outside])] = True
+    reach[0] = False
+    w = np.where(reach[lab] & (solid == 0), np.maximum(fabric, plain), 0).astype(np.float32)
+    w = cv2.GaussianBlur(w, (0, 0), 1.0) * (1 - cv2.GaussianBlur(solid.astype(np.float32), (0, 0), 1.0))
+
+    alpha = (w * a + (1 - w) * m) * _smooth(m, 0, 0.15)
+    F = np.clip((I - (1 - alpha[..., None]) * B) / np.maximum(alpha[..., None], 1e-3), 0, 1)
+    return (F * 255 + 0.5).astype(np.uint8), (alpha * 255 + 0.5).astype(np.uint8), w, ""
+
+
 def trim_to_content(rgba: np.ndarray, pad: int, threshold: int = 8) -> np.ndarray:
     """Crop to the opaque bounding box plus `pad` transparent pixels (sprite-friendly output)."""
     ys, xs = np.nonzero(rgba[:, :, 3] > threshold)
@@ -1239,6 +1328,9 @@ class Options:
     modnet_ref_size: int = 512
     post: str = "Standard"                    # POST_LABELS key
     decontaminate: bool = True                # remove background colour fringe
+    sheer: bool = False                       # solve transparency of sheer fabric on a flat background
+    sheer_color: str = ""                     # '' = find the fabric colour, else #rrggbb
+    sheer_opacity: int = 28                   # higher = fabric comes out more solid
     trim: bool = False                        # crop to content
     pad: int = 4
     chroma: str = "None (transparent)"        # CHROMA_PRESETS key
@@ -1296,7 +1388,7 @@ class EngineCache:
             return eng
 
 
-def cut_out(engine: EngineBase, rgb: np.ndarray, opts: Options) -> np.ndarray:
+def cut_out(engine: EngineBase, rgb: np.ndarray, opts: Options, keep=(), notes: list | None = None) -> np.ndarray:
     """rgb (HxWx3 uint8) -> rgba (HxWx4 uint8): matte, edge cleanup, fringe removal, trim."""
     alpha = engine.matte(rgb)
     if alpha.shape[:2] != rgb.shape[:2]:
@@ -1304,8 +1396,14 @@ def cut_out(engine: EngineBase, rgb: np.ndarray, opts: Options) -> np.ndarray:
     if len(np.unique(alpha)) == 1:
         raise RuntimeError("model returned a flat matte (nothing found)")
     alpha = refine_alpha(alpha, POST_LABELS.get(opts.post, PostProcess.STANDARD))
-    if opts.decontaminate:
-        rgb = decontaminate(rgb, alpha)
+    fg = decontaminate(rgb, alpha) if opts.decontaminate else rgb
+    if opts.sheer:
+        sheer_fg, alpha, w, problem = sheer_cutout(rgb, alpha, opts.sheer_color, opts.sheer_opacity, keep)
+        w = np.clip(w * 4, 0, 1)[..., None]
+        fg = (sheer_fg * w + fg * (1 - w) + 0.5).astype(np.uint8)
+        if problem and notes is not None:
+            notes.append(problem)
+    rgb = fg
     rgba = np.dstack((rgb, alpha))
     if opts.trim:
         rgba = trim_to_content(rgba, opts.pad)
@@ -1358,7 +1456,7 @@ def default_output_for(src: str) -> str:
 
 def process_source(engine: EngineBase, src: str, opts: Options, out_dir: str, log=print,
                    progress=None, cancel: threading.Event | None = None, counter=None, claimed=None,
-                   errors: list | None = None) -> tuple:
+                   errors: list | None = None, keep=(), notes: list | None = None) -> tuple:
     """Cut out every frame of one source path. Returns (ok, fail, last_output_path, total_frames).
     `counter` is a shared [n] for sequence numbering across several sources in one run; `claimed`
     maps the output files written this session to the source that owns them; reasons for failed frames
@@ -1390,7 +1488,7 @@ def process_source(engine: EngineBase, src: str, opts: Options, out_dir: str, lo
             if not opts.overwrite:
                 path = unique_path(path)
             try:
-                rgba = cut_out(engine, item.rgb(), opts)
+                rgba = cut_out(engine, item.rgb(), opts, keep, notes)
                 save_rgba(rgba, path, chroma)
                 ok += 1
                 last = path
@@ -1742,6 +1840,7 @@ class PreviewPair:
         self.zoom, self.cx, self.cy = 1.0, 0.5, 0.5
         self._pending = False
         self._drag = None
+        self.pick = None  # one-shot callback(image x, image y) for the next click on the source
         self.canvases = []
         for i in range(2):
             c = tk.Canvas(parent, bg=THEME["entry"], highlightthickness=0, width=60, height=60)
@@ -1749,9 +1848,9 @@ class PreviewPair:
             c.bind("<MouseWheel>", lambda e: self._wheel(e, e.delta))
             c.bind("<Button-4>", lambda e: self._wheel(e, 1))
             c.bind("<Button-5>", lambda e: self._wheel(e, -1))
-            c.bind("<ButtonPress-1>", lambda e: setattr(self, "_drag", (e.x, e.y)))
+            c.bind("<ButtonPress-1>", self._press)
             c.bind("<B1-Motion>", self._pan)
-            c.bind("<Double-1>", lambda e: self.fit())
+            c.bind("<Double-1>", lambda e: self._press(e) if self.pick else self.fit())
             self.canvases.append(c)
 
     def set(self, side, image, text=""):
@@ -1782,6 +1881,32 @@ class PreviewPair:
         self.cx += dx * (1 / old - 1 / new) / im.width
         self.cy += dy * (1 / old - 1 / new) / im.height
         self.redraw()
+
+    def start_pick(self, callback):
+        self.pick = callback
+        self.canvases[0].config(cursor="crosshair")
+
+    def end_pick(self):
+        self.pick = None
+        self.canvases[0].config(cursor="")
+
+    def _press(self, e):
+        self._drag = (e.x, e.y)
+        im = self.images[0]
+        if self.pick is None or e.widget is not self.canvases[0] or im is None:
+            return
+        c, s = e.widget, self._scale(e.widget, im)
+        centre = []
+        for size, n, pos in ((c.winfo_width(), im.width, self.cx), (c.winfo_height(), im.height, self.cy)):
+            half = size / 2 / s / n
+            centre.append(0.5 if half >= 0.5 else min(1 - half, max(half, pos)))
+        x = centre[0] * im.width + (e.x - c.winfo_width() / 2) / s
+        y = centre[1] * im.height + (e.y - c.winfo_height() / 2) / s
+        self._drag = None
+        if 0 <= x < im.width and 0 <= y < im.height:
+            pick = self.pick
+            self.end_pick()
+            pick(int(x), int(y))
 
     def _pan(self, e):
         im = self.images[self.canvases.index(e.widget)]
@@ -1822,13 +1947,14 @@ class PreviewPair:
 
 
 class QueueEntry:
-    __slots__ = ("iid", "path", "kind", "state", "status", "output", "frames", "made_with", "seq0", "error")
+    __slots__ = ("iid", "path", "kind", "state", "status", "output", "frames", "made_with", "seq0", "error", "keep")
 
     def __init__(self, iid, path, kind):
         self.iid, self.path, self.kind = iid, path, kind
         self.state = "queued"  # queued | working | done | failed | stopped
         self.status, self.output, self.frames, self.made_with = "Queued", "", "", ""
         self.error = ""
+        self.keep = []  # 'Keep solid' clicks, as fractions of the image
         self.seq0 = None  # first sequence number, kept so a redo replaces its own files
 
 
@@ -2105,7 +2231,7 @@ class App:
 
         root.bind("<Control-o>", lambda e: self.add_files())
         root.bind("<F5>", lambda e: self.redo_selected())
-        root.bind("<Escape>", lambda e: self.stop())
+        root.bind("<Escape>", lambda e: self.preview.end_pick() if self.preview.pick else self.stop())
         for k in V:
             V[k].trace_add("write", lambda *_: self._sync())
         self._fill_engines()
@@ -2148,10 +2274,54 @@ class App:
         ttk.Checkbutton(f, text="Remove background colour from edges", variable=V["decontaminate"]).grid(
             row=6, column=1, sticky="w")
         self.device_cb = self._combo(f, "Run on", self.device_title, [DEVICE_AUTO], 7)
+        ttk.Checkbutton(f, text="See-through fabric (plain background)", variable=V["sheer"]).grid(row=8, column=1, sticky="w")
+        self.sheer_box = sh = ttk.Frame(f, style="Panel.TFrame")
+        sh.grid(row=9, column=1, sticky="ew")
+        self.sheer_swatch = self.tk.Label(sh, width=8, font=("Segoe UI", 9), relief="flat")
+        self.sheer_swatch.grid(row=0, column=0, sticky="ns")
+        ttk.Button(sh, text="Pick fabric", command=self.pick_fabric).grid(row=0, column=1, padx=self.px(4))
+        ttk.Button(sh, text="Auto", width=5, command=lambda: V["sheer_color"].set("")).grid(row=0, column=2)
+        ttk.Button(sh, text="Keep solid...", command=self.pick_solid).grid(row=1, column=1, padx=self.px(4), pady=self.px(4), sticky="ew")
+        ttk.Button(sh, text="Reset", width=5, command=self.reset_solid).grid(row=1, column=2)
+        ttk.Label(sh, text="Solidity %", style="Muted.TLabel").grid(row=2, column=0, sticky="w")
+        ttk.Spinbox(sh, from_=0, to=75, increment=5, textvariable=V["sheer_opacity"], width=5).grid(row=2, column=1, sticky="w", padx=self.px(4))
         self.device_cb.bind("<<ComboboxSelected>>", lambda e: self._device_picked())
         self.model_hint = None
         V["engine"].trace_add("write", lambda *_: self._engine_options())
         V["model"].trace_add("write", lambda *_: self._update_model_hint())
+
+    def pick_fabric(self):
+        if self.preview.images[0] is None:
+            self.status_var.set("Select an image in the list first")
+            return
+
+        def picked(x, y):
+            im = np.asarray(self.preview.images[0].convert("RGB"))[max(0, y - 2):y + 3, max(0, x - 2):x + 3]
+            self.V["sheer_color"].set("#%02x%02x%02x" % tuple(int(v) for v in np.median(im.reshape(-1, 3), axis=0)))
+            self.status_var.set("Fabric colour set. Cut out again to apply it")
+
+        self.preview.start_pick(picked)
+        self.status_var.set("Click the sheer fabric in the source picture, where the background shows through")
+
+    def pick_solid(self):
+        e = self._selected()
+        if e is None or self.preview.images[0] is None:
+            self.status_var.set("Select an image in the list first")
+            return
+
+        def picked(x, y):
+            im = self.preview.images[0]
+            e.keep = e.keep + [((x + 0.5) / im.width, (y + 0.5) / im.height)]
+            self.status_var.set(f"{len(e.keep)} part(s) kept solid in this image. Cut out again to apply")
+
+        self.preview.start_pick(picked)
+        self.status_var.set("Click a part of the source picture that wrongly became see-through")
+
+    def reset_solid(self):
+        e = self._selected()
+        if e is not None:
+            e.keep = []
+            self.status_var.set("Kept-solid parts cleared for this image")
 
     def _fill_engines(self):
         """Usable methods first; the others stay visible and say why they are not usable."""
@@ -2272,13 +2442,20 @@ class App:
         self.device_title.set(next((lab for d, lab in self.devices if d == o.device), DEVICE_AUTO))
         self.suffix_entry.config(state="normal" if o.naming == "keep" else "disabled")
         self.pad_spin.config(state="normal" if o.trim else "disabled")
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", o.sheer_color):
+            o.sheer_color = ""
+        self.sheer_swatch.config(text="" if o.sheer_color else "auto", bg=o.sheer_color or THEME["entry"], fg=THEME["muted"])
+        if o.sheer:
+            self.sheer_box.grid()
+        else:
+            self.sheer_box.grid_remove()
         self._update_engine_hint()
         self._refresh_run()
 
     def _made_with(self, o: Options) -> str:
         what = {"rembg": o.model, "birefnet": o.repo or o.variant, "transparent_bg": o.tb_mode,
                 "modnet": o.modnet_ref_size}[o.engine]
-        return f"{ENGINE_TITLES[o.engine].split(' (')[0]} · {what} · {o.post}"
+        return f"{ENGINE_TITLES[o.engine].split(' (')[0]} · {what} · {o.post}" + (" · sheer" if o.sheer else "")
 
     def _targets(self) -> tuple:
         """What the main button will do: (rows, label)."""
@@ -2649,7 +2826,7 @@ class App:
                     if total > 1 and i % 5 == 0:
                         self._post("row", e.iid, "working", f"Working {i} / {total}", last, str(total), "")
 
-                errors = []
+                errors, notes = [], []
                 e.error = ""
                 try:
                     out_dir = opts.output.strip() or default_output_for(e.path)
@@ -2660,7 +2837,10 @@ class App:
                         counter = [e.seq0 - 1]
                     ok, bad, last, total = process_source(engine, e.path, opts, out_dir, log=self.log, progress=progress,
                                                           cancel=self.cancel, counter=counter, claimed=self.claimed,
-                                                          errors=errors)
+                                                          errors=errors, keep=tuple(e.keep), notes=notes)
+                    if notes:
+                        self.log(f"[sheer] {os.path.basename(e.path)}: {notes[0]}")
+                        self._post("problem", f"{os.path.basename(e.path)}: {notes[0]}", "")
                     if counter:
                         seq_next = max(seq_next, counter[0] + 1)
                     written += ok
@@ -2843,6 +3023,9 @@ def main(argv=None):
     ap.add_argument("--modnet-ref-size", type=int, default=None)
     ap.add_argument("--post", default=None, choices=list(POST_LABELS))
     ap.add_argument("--no-decontaminate", action="store_true", help="keep the original edge colours")
+    ap.add_argument("--sheer", nargs="?", const="", default=None, metavar="#RRGGBB",
+                    help="solve see-through fabric on a plain background; optional fabric colour")
+    ap.add_argument("--sheer-opacity", type=int, default=None, metavar="0-75", help="higher = more solid (default 28)")
     ap.add_argument("--trim", type=int, default=None, metavar="PAD", help="crop to content with PAD px padding")
     ap.add_argument("--naming", default=None, choices=["keep", "sequence"])
     ap.add_argument("--suffix", default=None)
@@ -2901,6 +3084,12 @@ def main(argv=None):
         o.output = a.output
     if a.no_decontaminate:
         o.decontaminate = False
+    if a.sheer is not None:
+        if a.sheer and not re.fullmatch(r"#[0-9a-fA-F]{6}", a.sheer):
+            ap.error("--sheer colour must look like #cfa8e0")
+        o.sheer, o.sheer_color = True, a.sheer
+    if a.sheer_opacity is not None:
+        o.sheer_opacity = max(0, min(75, a.sheer_opacity))
     if a.trim is not None:
         o.trim, o.pad = True, a.trim
     if a.no_overwrite:
